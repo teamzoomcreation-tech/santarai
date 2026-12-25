@@ -19,8 +19,6 @@ import Stripe from 'stripe'
 import { createClient } from '@supabase/supabase-js'
 import { setPlan, type PlanTier } from '@/lib/supabase/user-balance'
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!)
-
 const PLAN_TOKENS: Record<string, number> = {
   STARTER: 500_000,
   PRO: 2_500_000,
@@ -42,11 +40,14 @@ export async function POST(req: Request) {
   const rawBody = await req.text()
   const sig = req.headers.get('stripe-signature')
 
+  const stripeSecretKey = process.env.STRIPE_SECRET_KEY
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET
-  if (!webhookSecret) {
-    console.error('[stripe/webhook] STRIPE_WEBHOOK_SECRET manquant')
+  if (!stripeSecretKey || !webhookSecret) {
+    console.error('[stripe/webhook] STRIPE_SECRET_KEY ou STRIPE_WEBHOOK_SECRET manquant')
     return NextResponse.json({ error: 'Configuration serveur manquante' }, { status: 500 })
   }
+
+  const stripe = new Stripe(stripeSecretKey)
 
   // ── 1. Vérification signature Stripe ──────────────────────────────────────
   let event: Stripe.Event

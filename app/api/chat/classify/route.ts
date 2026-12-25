@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server"
+import { requireAuthenticatedUser } from "@/lib/supabase/api-auth"
 
 /**
  * Classification d'intention pour le chat direct.
@@ -76,6 +77,9 @@ function isFollowUpToTask(lastAssistantMessage: string | undefined): boolean {
 }
 
 export async function POST(req: Request) {
+  const auth = await requireAuthenticatedUser()
+  if (auth.error) return auth.error
+
   try {
     const body = await req.json().catch(() => ({}))
     const message = typeof body.message === "string" ? body.message : ""

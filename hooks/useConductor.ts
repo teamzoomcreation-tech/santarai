@@ -31,19 +31,19 @@ export function useConductor(userId: string | undefined, options?: UseConductorO
       setError(null)
       setData(null)
       setIsLoading(true)
-      toast.info('Analyse de l\'objectif...', { id: 'conductor-start', duration: 0 })
+      toast.info("Analyse de l'objectif...", { id: 'conductor-start', duration: 0 })
 
       try {
         const res = await fetch('/api/conductor', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt: trimmed, userId }),
+          body: JSON.stringify({ mode: 'simulate', prompt: trimmed }),
         })
 
         const json = await res.json().catch(() => ({}))
-        toast.dismiss('conductor-start')
 
         if (!res.ok) {
+          toast.dismiss('conductor-start')
           const message = json.error || res.statusText || 'Erreur lors de la création du projet'
           setError(message)
           toast.error(message)
@@ -51,7 +51,10 @@ export function useConductor(userId: string | undefined, options?: UseConductorO
         }
 
         if (json.status === 'MISSING_RESOURCES') {
-          const msg = json.message || `Agents requis : ${(json.missing_roles || []).join(', ')}. Utilisez le Cerveau Central sur le Dashboard pour déployer l'équipe automatiquement (achat groupé + création du projet).`
+          toast.dismiss('conductor-start')
+          const msg =
+            json.message ||
+            `Agents requis : ${(json.missing_roles || []).join(', ')}. Utilisez le Cerveau Central sur le Dashboard pour déployer l'équipe automatiquement.`
           setError(msg)
           toast.error('Ressources manquantes', {
             description: msg,
@@ -60,7 +63,32 @@ export function useConductor(userId: string | undefined, options?: UseConductorO
           return
         }
 
-        const payload = { projectId: json.projectId }
+        // Si le plan est simulé et valide, lancer immédiatement l'exécution
+        let finalJson = json
+        if (json.status === 'SIMULATED' && json.plan) {
+          const execRes = await fetch('/api/conductor', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: 'execute', plan: json.plan }),
+          })
+          finalJson = await execRes.json().catch(() => ({}))
+          if (!execRes.ok) {
+            toast.dismiss('conductor-start')
+            const message = finalJson.error || 'Erreur lors du déploiement du projet'
+            setError(message)
+            toast.error(message)
+            return
+          }
+        }
+
+        toast.dismiss('conductor-start')
+        if (!finalJson.projectId) {
+          setError('Aucun projectId retourné par le Conductor')
+          toast.error('Création de projet incomplète')
+          return
+        }
+
+        const payload = { projectId: finalJson.projectId }
         setData(payload)
         toast.success('Projet initialisé avec succès', {
           description: 'Missions et tâches ont été créées.',

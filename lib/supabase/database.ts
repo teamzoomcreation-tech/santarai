@@ -137,10 +137,23 @@ export async function addAgent(userId: string, agent: Omit<Agent, "id">): Promis
 export async function removeAgent(agentId: string, userId?: string): Promise<void> {
   if (!agentId) return
   if (userId) {
+    const catalogEntry = [...MARKET_CATALOG, ...(MARKET_AGENTS || [])].find(
+      (x) => x.id?.toLowerCase() === agentId.toLowerCase() || x.name?.toUpperCase() === agentId.toUpperCase()
+    )
     const { error: uaError } = await supabase
       .from("user_agents")
       .delete()
       .match({ user_id: userId, agent_id: agentId })
+
+    if (catalogEntry?.name) {
+      await supabase
+        .from("agents")
+        .delete()
+        .match({ user_id: userId, name: catalogEntry.name })
+    } else {
+      await supabase.from("agents").delete().match({ user_id: userId, id: agentId })
+    }
+
     if (!uaError) return
   }
   const { error } = await supabase.from("agents").delete().eq("id", agentId)
@@ -403,6 +416,7 @@ export async function addProject(userId: string, project: { name: string; dueDat
 // Les tâches sont liées au projet via missions.project_id.
 const TASK_STATUS_TO_COLUMN: Record<string, "todo" | "inprogress" | "done"> = {
   pending: "todo",
+  in_progress: "inprogress",
   working: "inprogress",
   done: "done",
 }
@@ -472,7 +486,7 @@ export async function getTasks(projectId: string): Promise<{
 
 const INITIAL_STATUS_TO_DB: Record<string, string> = {
   todo: "pending",
-  inprogress: "working",
+  inprogress: "in_progress",
   done: "done",
 }
 
@@ -519,11 +533,15 @@ export async function addTask(
     throw err
   }
 
+  const { data: { user } } = await supabase.auth.getUser()
+
   const status = task.initialStatus ?? "todo"
   const dbStatus = INITIAL_STATUS_TO_DB[status] ?? "pending"
   const agentId = (task.agentId ?? "ZEN").toString().trim() || "ZEN"
 
   const payload = {
+    user_id: user?.id ?? null,
+    project_id: projectId.trim(),
     mission_id: missionId,
     agent_id: agentId,
     title: String(task.title ?? "").trim() || "Sans titre",
@@ -557,7 +575,7 @@ export async function addTask(
 
 const UI_STATUS_TO_DB: Record<string, string> = {
   todo: "pending",
-  inprogress: "working",
+  inprogress: "in_progress",
   done: "done",
 }
 

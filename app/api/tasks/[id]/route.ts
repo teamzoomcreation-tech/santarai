@@ -1,40 +1,28 @@
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
-import { NextResponse } from 'next/server';
+import { NextResponse } from 'next/server'
+import { requireAuthenticatedUser } from '@/lib/supabase/api-auth'
 
 export async function DELETE(
-  request: Request,
+  _request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const { id } = await params;
-  
-  const cookieStore = await cookies();
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    {
-      cookies: {
-        getAll() { return cookieStore.getAll() },
-        setAll(cookiesToSet) {
-           try {
-             cookiesToSet.forEach(({ name, value, options }) => cookieStore.set(name, value, options))
-           } catch {}
-        },
-      },
-    }
-  );
+  const auth = await requireAuthenticatedUser()
+  if (auth.error) return auth.error
+  const { supabase } = auth
 
-  console.log("🗑️ SUPPRESSION TÂCHE ID:", id);
+  const { id } = await params
+  if (!id?.trim()) {
+    return NextResponse.json({ error: 'Task ID required' }, { status: 400 })
+  }
 
   const { error } = await supabase
     .from('tasks')
     .delete()
-    .eq('id', id);
+    .eq('id', id.trim())
 
   if (error) {
-    console.error("❌ Erreur Delete Task:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    console.error('[tasks/delete] Error:', error)
+    return NextResponse.json({ error: error.message }, { status: 500 })
   }
 
-  return NextResponse.json({ success: true });
+  return NextResponse.json({ success: true })
 }

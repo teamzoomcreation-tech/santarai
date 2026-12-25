@@ -293,8 +293,7 @@ export default function GlobalChat({ agent, onClose, onResetAgent, isFloating, p
           const { done, value } = await reader!.read()
           if (done) break
           const chunk = decoder.decode(value, { stream: true })
-          const textChunk = chunk.replace(/0:"/g, '').replace(/"/g, '')
-          assistantMessage.content += textChunk
+          assistantMessage.content += chunk
           setMessages(prev => {
             const newHistory = [...prev]
             newHistory[newHistory.length - 1] = { ...assistantMessage }

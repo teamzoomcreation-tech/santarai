@@ -1,32 +1,42 @@
 import { NextResponse } from 'next/server'
 import Stripe from 'stripe'
-import { createClient } from '@/lib/supabase/server'
+import { requireAuthenticatedUser } from '@/lib/supabase/api-auth'
+import { PLAN_TOKENS, type PlanTier } from '@/lib/supabase/user-balance'
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!)
+/**
+ * Table officielle des prix côté serveur (en centimes d'euro).
+ * Ne JAMAIS faire confiance à un montant envoyé par le client.
+ */
+const SERVER_PLAN_PRICES_CENTS: Record<Exclude<PlanTier, 'FREE'>, number> = {
+  STARTER: 1490,     // 14,90 €
+  PRO: 4900,         // 49,00 €
+  ENTERPRISE: 12900, // 129,00 €
+}
 
 export async function POST(req: Request) {
   try {
     // ── 1. Authentification obligatoire ─────────────────────────────────────
-    const supabase = await createClient()
-    const { data: { user }, error: authError } = await supabase.auth.getUser()
+    const auth = await requireAuthenticatedUser()
+    if (auth.error) return auth.error
+    const { user } = auth
 
-    if (authError || !user) {
-      return NextResponse.json({ error: 'Non authentifié' }, { status: 401 })
+    if (!process.env.STRIPE_SECRET_KEY) {
+      return NextResponse.json({ error: 'STRIPE_SECRET_KEY non configurée' }, { status: 500 })
     }
 
-    // ── 2. Validation du body ────────────────────────────────────────────────
-    const { priceId, planName, tokensAmount } = await req.json()
+    // ── 2. Validation du plan (prix & tokens calculés uniquement côté serveur)
+    const body = await req.json().catch(() => ({}))
+    const planName = String(body.planName ?? '').toUpperCase() as Exclude<PlanTier, 'FREE'>
 
-    if (!['STARTER', 'PRO', 'ENTERPRISE'].includes(planName)) {
+    if (!(planName in SERVER_PLAN_PRICES_CENTS)) {
       return NextResponse.json({ error: 'Plan invalide' }, { status: 400 })
     }
 
-    const amount = Math.round(Number(priceId) * 100)
-    if (!amount || amount <= 0) {
-      return NextResponse.json({ error: 'Montant invalide' }, { status: 400 })
-    }
+    const amount = SERVER_PLAN_PRICES_CENTS[planName]
+    const tokensAmount = PLAN_TOKENS[planName]
 
     const origin = req.headers.get('origin') || process.env.NEXT_PUBLIC_APP_URL || ''
+    const stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
 
     // ── 3. Création session Stripe avec metadata utilisateur ─────────────────
     const session = await stripe.checkout.sessions.create({
@@ -38,7 +48,7 @@ export async function POST(req: Request) {
             currency: 'eur',
             product_data: {
               name: `SANTARAI — Plan ${planName}`,
-              description: `Recharge immédiate de ${Number(tokensAmount).toLocaleString()} Tokens.`,
+              description: `Recharge immédiate de ${tokensAmount.toLocaleString()} Tokens.`,
               images: ['https://cdn-icons-png.flaticon.com/512/4712/4712035.png'],
             },
             unit_amount: amount,
@@ -47,7 +57,6 @@ export async function POST(req: Request) {
         },
       ],
       mode: 'payment',
-      // Metadata sécurisée — le webhook Stripe l'utilise pour créditer le bon user
       metadata: {
         userId: user.id,
         planName,

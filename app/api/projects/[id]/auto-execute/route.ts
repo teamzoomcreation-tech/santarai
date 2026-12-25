@@ -4,9 +4,11 @@
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { NextResponse } from "next/server"
-import { createClient } from "@supabase/supabase-js"
-import OpenAI from "openai"
+import { NextResponse } from 'next/server'
+import OpenAI from 'openai'
+import { getEnterprisePromptBlock } from '@/lib/agentDirectives'
+import { requireAuthenticatedUser, verifyProjectOwnership } from '@/lib/supabase/api-auth'
+import { supabaseAdmin } from '@/lib/supabase/supabase-admin'
 
 export const maxDuration = 60
 
@@ -21,10 +23,11 @@ async function executeOneTask(
     const instruction =
       (task.description as string) ||
       (task.title as string) ||
-      "Complète cette tâche selon les directives du projet."
-    const agentRole = (task.agent_name as string) || "Assistant IA SantarAI"
+      'Complète cette tâche selon les directives du projet.'
+    const agentRole = (task.agent_name as string) || 'Assistant IA SantarAI'
+    const enterpriseBlock = getEnterprisePromptBlock(task.agent_name ?? task.agent_id)
 
-    const systemPrompt = `Tu es un expert d'élite de l'agence virtuelle SantarAI. Tu produis des livrables B2B haut de gamme.
+    const systemPrompt = `${enterpriseBlock ? `${enterpriseBlock}\n\n` : ''}Tu es un expert d'élite de l'agence virtuelle SantarAI. Tu produis des livrables B2B haut de gamme.
 
 RÈGLES ABSOLUES :
 1. AUCUN style conversationnel. Ton direct, sec, orienté résultat. Pas de bonjour, pas de "Voici".
@@ -45,41 +48,42 @@ RÈGLES ABSOLUES :
 4. Rôle : ${agentRole}. Produis le livrable complet sans couper ta réponse.`
 
     const completion = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
+      model: 'gpt-4o-mini',
       messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: instruction },
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: instruction },
       ],
       temperature: 0.7,
       max_tokens: 4096,
     })
 
     const outputContent =
-      completion.choices[0]?.message?.content?.trim() || "(Aucun contenu généré)"
+      completion.choices[0]?.message?.content?.trim() || '(Aucun contenu généré)'
 
     const isCode =
       /^```[\s\S]*?```/m.test(outputContent) ||
-      outputContent.includes("function ") ||
-      outputContent.includes("const ") ||
-      outputContent.includes("SELECT ") ||
-      outputContent.includes("import ")
+      outputContent.includes('function ') ||
+      outputContent.includes('const ') ||
+      outputContent.includes('SELECT ') ||
+      outputContent.includes('import ')
 
     const { error } = await supabase
-      .from("tasks")
+      .from('tasks')
       .update({
         output_content: outputContent,
-        output_type: isCode ? "code" : "text",
-        status: "done",
+        output_type: isCode ? 'code' : 'text',
+        status: 'done',
+        updated_at: new Date().toISOString(),
       })
-      .eq("id", task.id as string)
+      .eq('id', task.id as string)
 
     if (error) return { id: task.id as string, success: false, error: error.message }
     return { id: task.id as string, success: true }
   } catch (err) {
     return {
-      id: (task.id as string) ?? "unknown",
+      id: (task.id as string) ?? 'unknown',
       success: false,
-      error: err instanceof Error ? err.message : "Erreur inconnue",
+      error: err instanceof Error ? err.message : 'Erreur inconnue',
     }
   }
 }
@@ -88,29 +92,37 @@ export async function POST(
   _req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAuthenticatedUser()
+  if (auth.error) return auth.error
+  const { user } = auth
+
   const { id: projectId } = await context.params
 
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY
   const openaiKey = process.env.OPENAI_API_KEY
-
-  if (!supabaseUrl || !serviceKey || !openaiKey) {
-    return NextResponse.json({ error: "Configuration serveur manquante" }, { status: 500 })
+  if (!openaiKey) {
+    return NextResponse.json({ error: 'Configuration OpenAI manquante' }, { status: 500 })
   }
 
-  // Client admin Supabase (bypass RLS)
-  const supabase = createClient(supabaseUrl, serviceKey, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  })
+  let supabase: ReturnType<typeof supabaseAdmin>
+  try {
+    supabase = supabaseAdmin()
+  } catch {
+    return NextResponse.json({ error: 'Configuration serveur manquante' }, { status: 500 })
+  }
+
+  const ownsProject = await verifyProjectOwnership(supabase, projectId, user.id)
+  if (!ownsProject) {
+    return NextResponse.json({ error: 'Projet introuvable ou accès refusé' }, { status: 403 })
+  }
 
   // 1. Récupérer les missions du projet
   const { data: missions, error: missionsError } = await supabase
-    .from("missions")
-    .select("id, agent_name")
-    .eq("project_id", projectId)
+    .from('missions')
+    .select('id, agent_name')
+    .eq('project_id', projectId)
 
   if (missionsError || !missions || (missions as any[]).length === 0) {
-    return NextResponse.json({ message: "Aucune mission trouvée", executed: 0 })
+    return NextResponse.json({ message: 'Aucune mission trouvée', executed: 0 })
   }
 
   const missionIds: string[] = (missions as any[]).map((m) => m.id)
@@ -121,25 +133,24 @@ export async function POST(
 
   // 2. Récupérer les tâches pending de ces missions
   const { data: rawTasks, error: tasksError } = await supabase
-    .from("tasks")
-    .select("id, title, description, agent_id, status, mission_id")
-    .in("mission_id", missionIds)
-    .eq("status", "pending")
+    .from('tasks')
+    .select('id, title, description, agent_id, status, mission_id')
+    .in('mission_id', missionIds)
+    .eq('status', 'pending')
     .limit(10)
 
   if (tasksError || !rawTasks || (rawTasks as any[]).length === 0) {
-    return NextResponse.json({ message: "Aucune tâche pending", executed: 0 })
+    return NextResponse.json({ message: 'Aucune tâche pending', executed: 0 })
   }
 
-  // Enrichir avec le nom de l'agent depuis la mission
   const tasks = (rawTasks as any[]).map((t) => ({
     ...t,
     agent_name: t.mission_id ? (agentByMission[t.mission_id] ?? null) : null,
   }))
 
-  // 3. Marquer toutes les tâches "in_progress"
+  // 3. Marquer les tâches "in_progress"
   const taskIds = tasks.map((t) => t.id as string)
-  await supabase.from("tasks").update({ status: "in_progress" }).in("id", taskIds)
+  await supabase.from('tasks').update({ status: 'in_progress' }).in('id', taskIds)
 
   const openai = new OpenAI({ apiKey: openaiKey })
   const results: { id: string; success: boolean; error?: string }[] = []
@@ -152,27 +163,36 @@ export async function POST(
     )
     for (const r of settled) {
       results.push(
-        r.status === "fulfilled"
+        r.status === 'fulfilled'
           ? r.value
-          : { id: "unknown", success: false, error: String(r.reason) }
+          : { id: 'unknown', success: false, error: String(r.reason) }
       )
     }
   }
 
-  // 5. Passer les missions en "done" si toutes leurs tâches le sont
+  // 5. Passer les missions en "completed" si toutes leurs tâches sont "done"
+  let totalTasksCount = 0
+  let doneTasksCount = 0
   for (const missionId of missionIds) {
     const { data: mTasks } = await supabase
-      .from("tasks")
-      .select("status")
-      .eq("mission_id", missionId)
+      .from('tasks')
+      .select('status')
+      .eq('mission_id', missionId)
 
-    if (
-      Array.isArray(mTasks) &&
-      mTasks.length > 0 &&
-      (mTasks as any[]).every((t) => t.status === "done")
-    ) {
-      await supabase.from("missions").update({ status: "done" }).eq("id", missionId)
+    if (Array.isArray(mTasks) && mTasks.length > 0) {
+      totalTasksCount += mTasks.length
+      const doneInMission = (mTasks as any[]).filter((t) => t.status === 'done').length
+      doneTasksCount += doneInMission
+      if (doneInMission === mTasks.length) {
+        await supabase.from('missions').update({ status: 'completed' }).eq('id', missionId)
+      }
     }
+  }
+
+  // 6. Mettre à jour la progression du projet
+  if (totalTasksCount > 0) {
+    const progress = Math.round((doneTasksCount / totalTasksCount) * 100)
+    await supabase.from('projects').update({ progress, progression: progress }).eq('id', projectId)
   }
 
   return NextResponse.json({

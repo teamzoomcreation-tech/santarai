@@ -1,61 +1,56 @@
-import { createClient } from "@supabase/supabase-js"
-import { NextResponse } from "next/server"
-import OpenAI from "openai"
+import { NextResponse } from 'next/server'
+import OpenAI from 'openai'
+import { getEnterprisePromptBlock } from '@/lib/agentDirectives'
+import { requireAuthenticatedUser, verifyTaskOwnership } from '@/lib/supabase/api-auth'
+import { supabaseAdmin } from '@/lib/supabase/supabase-admin'
 
 export const maxDuration = 30
 
 /**
  * Factory Mode - Génération automatique du contenu via OpenAI
  * POST { taskId, instruction, agentRole }
- * → Génère le contenu, met à jour la tâche (output_content, status = 'done')
- *
- * Client Admin (Service Role) : bypass RLS, droits Super Admin pour écrire dans tasks.
+ * Vérifie l'authentification et la propriété de la tâche avant toute exécution IA.
  */
 export async function POST(req: Request) {
   try {
+    const auth = await requireAuthenticatedUser()
+    if (auth.error) return auth.error
+    const { user } = auth
+
     const openaiKey = process.env.OPENAI_API_KEY
     if (!openaiKey) {
-      return NextResponse.json(
-        { error: "OPENAI_API_KEY is missing" },
-        { status: 500 }
-      )
+      return NextResponse.json({ error: 'OPENAI_API_KEY is missing' }, { status: 500 })
     }
 
     const body = await req.json().catch(() => ({}))
     const { taskId, instruction, agentRole } = body
-    if (!taskId || typeof instruction !== "string") {
+    if (!taskId || typeof instruction !== 'string') {
       return NextResponse.json(
-        { error: "taskId and instruction are required" },
+        { error: 'taskId and instruction are required' },
         { status: 400 }
       )
     }
 
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
-    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY
-    if (!supabaseUrl || !serviceKey) {
-      return NextResponse.json({ error: "Configuration Supabase manquante" }, { status: 500 })
+    let admin: ReturnType<typeof supabaseAdmin>
+    try {
+      admin = supabaseAdmin()
+    } catch {
+      return NextResponse.json({ error: 'Configuration Supabase manquante' }, { status: 500 })
     }
 
-    const supabase = createClient(supabaseUrl, serviceKey, {
-      auth: {
-        persistSession: false,
-      },
-    })
-
-    const { data: task, error: taskError } = await supabase
-      .from("tasks")
-      .select("id, mission_id, agent_id, title, description")
-      .eq("id", taskId)
-      .single()
-
-    if (taskError || !task) {
-      return NextResponse.json({ error: "Task not found" }, { status: 404 })
+    const ownership = await verifyTaskOwnership(admin, String(taskId), user.id)
+    if (!ownership.ok || !ownership.task) {
+      return NextResponse.json({ error: 'Tâche introuvable ou accès refusé' }, { status: 403 })
     }
 
-    const prompt = String(instruction ?? task.description ?? task.title ?? "").trim() || task.title
-    const role = String(agentRole ?? "Assistant polyvalent").trim()
+    const task = ownership.task
+    const prompt = String(instruction ?? task.description ?? task.title ?? '').trim() || String(task.title ?? '')
+    const role = String(agentRole ?? 'Assistant polyvalent').trim()
+    const enterpriseBlock = getEnterprisePromptBlock(
+      typeof task.agent_id === 'string' ? task.agent_id : undefined
+    )
 
-    const systemPrompt = `Tu es un expert d'élite de l'agence virtuelle SantarAI. Tu produis des livrables B2B haut de gamme.
+    const systemPrompt = `${enterpriseBlock ? `${enterpriseBlock}\n\n` : ''}Tu es un expert d'élite de l'agence virtuelle SantarAI. Tu produis des livrables B2B haut de gamme.
 
 RÈGLES ABSOLUES :
 1. AUCUN style conversationnel. Ne dis jamais bonjour, ni "Voici le travail", ni "J'ai préparé pour vous". Ne dis jamais "En tant qu'IA" ou t'excuser de manière robotique.
@@ -78,64 +73,94 @@ RÈGLES ABSOLUES :
 
     const openai = new OpenAI({ apiKey: openaiKey })
     const completion = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
+      model: 'gpt-4o-mini',
       messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: prompt },
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: prompt },
       ],
       temperature: 0.7,
       max_tokens: 8192,
     })
-    // Pas de stream : la réponse complète est disponible avant l'update Supabase
-    const outputContent =
-      completion.choices[0]?.message?.content?.trim() ??
-      "(Aucun contenu généré)"
 
-    // Contenu généré avec succès
+    const outputContent =
+      completion.choices[0]?.message?.content?.trim() ?? '(Aucun contenu généré)'
 
     const isCode =
       /^```[\s\S]*?```/m.test(outputContent) ||
-      outputContent.includes("def ") ||
-      outputContent.includes("function ") ||
-      outputContent.includes("const ") ||
-      outputContent.includes("import ") ||
-      outputContent.includes("SELECT ") ||
-      outputContent.includes("CREATE TABLE") ||
-      outputContent.includes("INSERT INTO") ||
+      outputContent.includes('def ') ||
+      outputContent.includes('function ') ||
+      outputContent.includes('const ') ||
+      outputContent.includes('import ') ||
+      outputContent.includes('SELECT ') ||
+      outputContent.includes('CREATE TABLE') ||
+      outputContent.includes('INSERT INTO') ||
       /\b\.(sql|tsx|ts|jsx)\b/.test(outputContent)
 
-    const outputType = isCode ? "code" : "text"
+    const outputType = isCode ? 'code' : 'text'
 
-    const { error: updateError } = await supabase
-      .from("tasks")
+    const { error: updateError } = await admin
+      .from('tasks')
       .update({
         output_content: outputContent,
         output_type: outputType,
-        status: "done",
+        status: 'done',
         updated_at: new Date().toISOString(),
       })
-      .eq("id", taskId)
+      .eq('id', taskId)
 
     if (updateError) {
-      console.error("[execute] Supabase update error:", updateError)
-      return NextResponse.json(
-        { error: updateError.message },
-        { status: 500 }
-      )
+      console.error('[execute] Supabase update error:', updateError)
+      return NextResponse.json({ error: updateError.message }, { status: 500 })
     }
 
-    // Tâche mise à jour avec succès
+    // Mettre à jour la mission parente et la progression projet si toutes les tâches sont done
+    const missionId = typeof task.mission_id === 'string' ? task.mission_id : null
+    if (missionId) {
+      const { count } = await admin
+        .from('tasks')
+        .select('*', { count: 'exact', head: true })
+        .eq('mission_id', missionId)
+        .neq('status', 'done')
+
+      if (count === 0) {
+        await admin.from('missions').update({ status: 'completed' }).eq('id', missionId)
+      }
+
+      const projectId =
+        typeof task.project_id === 'string'
+          ? task.project_id
+          : (await admin.from('missions').select('project_id').eq('id', missionId).maybeSingle()).data?.project_id
+
+      if (projectId) {
+        const { data: projectMissions } = await admin
+          .from('missions')
+          .select('id')
+          .eq('project_id', projectId)
+        const mIds = (projectMissions ?? []).map((m: { id: string }) => m.id)
+        if (mIds.length > 0) {
+          const { data: allTasks } = await admin
+            .from('tasks')
+            .select('status')
+            .in('mission_id', mIds)
+          if (allTasks && allTasks.length > 0) {
+            const doneCount = allTasks.filter((t: { status: string }) => t.status === 'done').length
+            const progress = Math.round((doneCount / allTasks.length) * 100)
+            await admin.from('projects').update({ progress, progression: progress }).eq('id', projectId)
+          }
+        }
+      }
+    }
 
     return NextResponse.json({
       success: true,
       output_content: outputContent,
       output_type: outputType,
-      status: "done",
+      status: 'done',
     })
   } catch (err) {
-    console.error("Execute task error:", err)
+    console.error('Execute task error:', err)
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Internal Server Error" },
+      { error: err instanceof Error ? err.message : 'Internal Server Error' },
       { status: 500 }
     )
   }

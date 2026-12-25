@@ -1,27 +1,25 @@
-/**
- * Conductor - Orchestrateur intelligent.
- * Crée des projets, missions et tâches à partir d'un objectif.
- * Facture les agents recrutés automatiquement (auto-fill).
- */
-
-import { NextResponse } from "next/server"
-import { createClient } from "@supabase/supabase-js"
-import OpenAI from "openai"
-import { MARKET_CATALOG } from "@/lib/catalog"
-import { getTreasury, debitTreasury } from "@/lib/supabase/user-balance"
+import { NextResponse } from 'next/server'
+import OpenAI from 'openai'
+import { MARKET_CATALOG } from '@/lib/catalog'
+import { requireAuthenticatedUser } from '@/lib/supabase/api-auth'
+import { supabaseAdmin } from '@/lib/supabase/supabase-admin'
+import { creditTreasury, debitTreasury, getTreasury } from '@/lib/supabase/user-balance'
 
 export const maxDuration = 30
 
 const AGENT_COST = 15_000 // TK par agent recruté (fallback si non trouvé au catalogue)
 
-function buildConductorPrompt(myAgents: { id: string; name: string; role: string }[], resources: { title?: string; file_type?: string; file_url?: string }[]) {
+function buildConductorPrompt(
+  myAgents: { id: string; name: string; role: string }[],
+  resources: { title?: string; file_type?: string; file_url?: string }[]
+) {
   const agentsJson = JSON.stringify(myAgents)
   const knowledgeBaseSection =
     resources.length > 0
       ? `---
 BASE DE CONNAISSANCES (LIBRARY):
 Voici les fichiers disponibles dans l'entreprise :
-${resources.map((r) => `- [${r.file_type || "fichier"}] ${r.title}`).join("\n")}
+${resources.map((r) => `- [${r.file_type || 'fichier'}] ${r.title}`).join('\n')}
 
 INSTRUCTION DE FILTRAGE SÉMANTIQUE (CRITIQUE) :
 1. Analyse le titre des fichiers par rapport à l'objectif du projet.
@@ -30,7 +28,7 @@ INSTRUCTION DE FILTRAGE SÉMANTIQUE (CRITIQUE) :
 3. Si un fichier est HORS-SUJET (ex: 'Recette Cuisine' pour un projet Tech), IGNORE-LE totalement. Ne le mentionne pas.
 ---
 `
-      : ""
+      : ''
   const roleMappingRule = `ASSOCIATION STRICTE OBJECTIF → REQUIRED_ROLES (À RESPECTER IMPÉRATIVEMENT) :
 - "Juridique", "Legal", "Contrat", "Audit juridique", "Loi", "Conformité", "RGPD", "Droit" → required_roles: ["LEGAL"] (agent DAIMYO, Elite)
 - "Marketing", "SEO", "Post", "Vente", "LinkedIn", "TikTok", "Newsletter", "Pub", "Campagne" → required_roles: ["MARKETING"] (GHOST, AKIRA, RADAR)
@@ -70,52 +68,52 @@ STRUCTURE OBLIGATOIRE :
 }
 
 export async function POST(req: Request) {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY
-  const openaiKey = process.env.OPENAI_API_KEY
+  const auth = await requireAuthenticatedUser()
+  if (auth.error) return auth.error
+  const userId = auth.user.id
 
-  if (!serviceKey || !supabaseUrl) {
+  const openaiKey = process.env.OPENAI_API_KEY
+  if (!openaiKey) {
+    return NextResponse.json({ error: 'FATAL: OPENAI_API_KEY is missing' }, { status: 500 })
+  }
+
+  let admin: ReturnType<typeof supabaseAdmin>
+  try {
+    admin = supabaseAdmin()
+  } catch (err) {
     return NextResponse.json(
-      { error: "FATAL: SUPABASE_SERVICE_ROLE_KEY or URL is missing in .env.local" },
+      { error: err instanceof Error ? err.message : 'Supabase admin configuration missing' },
       { status: 500 }
     )
   }
-  if (!openaiKey) {
-    return NextResponse.json({ error: "FATAL: OPENAI_API_KEY is missing" }, { status: 500 })
-  }
-
-  const supabaseAdmin = createClient(supabaseUrl, serviceKey, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  })
 
   try {
     const body = await req.json()
-    const mode = body.mode === "execute" ? "execute" : "simulate"
+    const mode = body.mode === 'execute' ? 'execute' : 'simulate'
     const prompt = body.prompt ?? body.objective
-    const userId = body.userId
     const plan = body.plan
-    const selectedAgentIds = Array.isArray(body.selectedAgentIds) ? body.selectedAgentIds.map((id: unknown) => String(id).trim().toLowerCase()) : null
+    const selectedAgentIds = Array.isArray(body.selectedAgentIds)
+      ? body.selectedAgentIds.map((id: unknown) => String(id).trim().toLowerCase())
+      : null
 
-    if (mode === "execute") {
-      if (!plan || typeof plan !== "object") {
-        return NextResponse.json({ error: "Missing or invalid 'plan' in body (required for mode: execute)" }, { status: 400 })
+    if (mode === 'execute') {
+      if (!plan || typeof plan !== 'object') {
+        return NextResponse.json(
+          { error: "Missing or invalid 'plan' in body (required for mode: execute)" },
+          { status: 400 }
+        )
       }
-      if (!userId || typeof userId !== "string") {
-        return NextResponse.json({ error: "Missing or invalid 'userId' in body (required)" }, { status: 400 })
-      }
-    } else {
-      if (!prompt || typeof prompt !== "string") {
-        return NextResponse.json({ error: "Missing or invalid 'prompt' or 'objective' in body" }, { status: 400 })
-      }
-      if (!userId || typeof userId !== "string") {
-        return NextResponse.json({ error: "Missing or invalid 'userId' in body (required)" }, { status: 400 })
-      }
+    } else if (!prompt || typeof prompt !== 'string') {
+      return NextResponse.json(
+        { error: "Missing or invalid 'prompt' or 'objective' in body" },
+        { status: 400 }
+      )
     }
 
     const [agentsResult, resourcesResult, userAgentsResult] = await Promise.all([
-      supabaseAdmin.from("agents").select("id, name, role").eq("user_id", userId),
-      supabaseAdmin.from("resources").select("title, file_type, file_url").eq("user_id", userId),
-      supabaseAdmin.from("user_agents").select("agent_id").eq("user_id", userId),
+      admin.from('agents').select('id, name, role').eq('user_id', userId),
+      admin.from('resources').select('title, file_type, file_url').eq('user_id', userId),
+      admin.from('user_agents').select('agent_id').eq('user_id', userId),
     ])
 
     const agents = agentsResult.data ?? []
@@ -124,78 +122,96 @@ export async function POST(req: Request) {
       .map((r) => String(r.agent_id).trim().toLowerCase())
       .filter(Boolean)
     const fromAgentsTable = agents.flatMap((a) => {
-      const catalog = MARKET_CATALOG.find((c) => c.name.toUpperCase() === (a.name ?? "").toUpperCase())
+      const catalog = MARKET_CATALOG.find((c) => c.name.toUpperCase() === (a.name ?? '').toUpperCase())
       return catalog ? [catalog.id.toLowerCase()] : []
     })
     const ownedAgentIds = new Set<string>([...fromUserAgents, ...fromAgentsTable])
     const agentById = Object.fromEntries(agents.map((a) => [a.id, a]))
     const agentByNameToRow = Object.fromEntries(
-      agents.map((a) => [(a.name ?? "").toUpperCase(), a])
+      agents.map((a) => [(a.name ?? '').toUpperCase(), a])
     )
 
     let projectData: Record<string, unknown>
-    if (mode === "execute") {
+    if (mode === 'execute') {
       projectData = plan
     } else {
       const systemPrompt = buildConductorPrompt(agents, resources)
       const openai = new OpenAI({ apiKey: openaiKey })
       const completion = await openai.chat.completions.create({
-        model: "gpt-4-turbo",
-        messages: [{ role: "system", content: systemPrompt }, { role: "user", content: prompt }],
-        response_format: { type: "json_object" },
+        model: 'gpt-4o',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: prompt },
+        ],
+        response_format: { type: 'json_object' },
         temperature: 0.3,
       })
-      let content = (completion.choices[0]?.message?.content ?? "{}").replace(/```json/gi, "").replace(/```/g, "").trim()
-      const si = content.indexOf("{")
-      const ei = content.lastIndexOf("}")
+      let content = (completion.choices[0]?.message?.content ?? '{}')
+        .replace(/```json/gi, '')
+        .replace(/```/g, '')
+        .trim()
+      const si = content.indexOf('{')
+      const ei = content.lastIndexOf('}')
       if (si >= 0 && ei > si) content = content.substring(si, ei + 1)
       projectData = JSON.parse(content)
     }
 
     const requiredRolesRaw = projectData.required_roles ?? (projectData.type ? [projectData.type] : [])
-    const validCategories = ["MARKETING", "TECH", "SALES", "DATA", "ADMIN", "ELITE", "LEGAL"]
+    const validCategories = ['MARKETING', 'TECH', 'SALES', 'DATA', 'ADMIN', 'ELITE', 'LEGAL']
     const requiredRoles = (Array.isArray(requiredRolesRaw) ? requiredRolesRaw : [String(requiredRolesRaw)])
       .map((r) => String(r).toUpperCase())
       .filter((r) => validCategories.includes(r))
-    if (requiredRoles.length === 0) requiredRoles.push("MARKETING")
+    if (requiredRoles.length === 0) requiredRoles.push('MARKETING')
 
     let missionsToProcess = (projectData.missions ?? []) as Record<string, unknown>[]
     if (!Array.isArray(missionsToProcess)) missionsToProcess = []
 
     const sanitizedMissions = missionsToProcess.map((m) => {
       let rawAgentId = (m.assigned_agent_id ?? m.agentId ?? null) as string | null
-      if (rawAgentId === "null" || rawAgentId === "" || (typeof rawAgentId !== "string" && rawAgentId != null)) rawAgentId = null
+      if (rawAgentId === 'null' || rawAgentId === '' || (typeof rawAgentId !== 'string' && rawAgentId != null)) {
+        rawAgentId = null
+      }
       let finalAgentId: string | null = rawAgentId && agents.find((a) => a.id === rawAgentId) ? rawAgentId : null
       if (!finalAgentId && rawAgentId) {
-        const byName = agents.find((a) => (a.name ?? "").toUpperCase() === String(rawAgentId).trim().toUpperCase())
+        const byName = agents.find((a) => (a.name ?? '').toUpperCase() === String(rawAgentId).trim().toUpperCase())
         if (byName) finalAgentId = byName.id
       }
-      const agentName = finalAgentId ? (agentById[finalAgentId]?.name ?? (m.agent_name as string) ?? null) : (m.agent_name as string) ?? null
+      const agentName = finalAgentId
+        ? (agentById[finalAgentId]?.name ?? (m.agent_name as string) ?? null)
+        : (m.agent_name as string) ?? null
       const cost = Math.max(0, Number(m.estimatedTokens ?? m.cost ?? 0) || 0)
-      return { ...m, assigned_agent_id: finalAgentId, agent_name: agentName, cost }
+      return {
+        ...m,
+        title: String(m.title ?? 'Mission sans titre').trim() || 'Mission sans titre',
+        description: m.description != null ? String(m.description) : null,
+        result_snippet: m.result_snippet != null ? String(m.result_snippet) : null,
+        assigned_agent_id: finalAgentId,
+        agent_name: agentName,
+        cost,
+      }
     })
 
     const userAgentCategories = new Set(
       agents.flatMap((a) => {
-        const catalog = MARKET_CATALOG.find((c) => c.name.toUpperCase() === (a.name ?? "").toUpperCase())
+        const catalog = MARKET_CATALOG.find((c) => c.name.toUpperCase() === (a.name ?? '').toUpperCase())
         if (!catalog) return []
-        const cats = [catalog.category]
-        if (catalog.name === "DAIMYO") cats.push("LEGAL" as any)
+        const cats: string[] = [catalog.category]
+        if (catalog.name === 'DAIMYO') cats.push('LEGAL')
         return cats
       })
     )
-    const missingRoles = requiredRoles.filter((r) => !userAgentCategories.has(r as any))
+    const missingRoles = requiredRoles.filter((r) => !userAgentCategories.has(r))
 
     const buildPlanPayload = () => {
       const teamNames = [...new Set(sanitizedMissions.map((m) => m.agent_name).filter(Boolean))] as string[]
       const totalCost = sanitizedMissions.reduce((s, m) => s + (m.cost ?? 0), 0)
       return {
-        objective: typeof prompt === "string" ? prompt : (projectData.objective as string) ?? "",
-        name: String(projectData.name ?? projectData.projectName ?? projectData.title ?? "Nouveau Projet").trim(),
-        description: String(projectData.description ?? projectData.squadName ?? "Généré par SantarAI").trim(),
+        objective: typeof prompt === 'string' ? prompt : (projectData.objective as string) ?? '',
+        name: String(projectData.name ?? projectData.projectName ?? projectData.title ?? 'Nouveau Projet').trim(),
+        description: String(projectData.description ?? projectData.squadName ?? 'Généré par SantarAI').trim(),
         type: projectData.type,
         required_roles: projectData.required_roles,
-        missions: sanitizedMissions.map((m: any) => ({
+        missions: sanitizedMissions.map((m: Record<string, unknown>) => ({
           title: m.title,
           assigned_agent_id: m.assigned_agent_id,
           agent_name: m.agent_name,
@@ -210,30 +226,30 @@ export async function POST(req: Request) {
       }
     }
 
-    if (missingRoles.length > 0) {
+    if (missingRoles.length > 0 && mode === 'simulate') {
       const LEGAL_AGENT_COST = 9000
       const estimatedCost = missingRoles.reduce((sum, role) => {
-        if (role === "LEGAL") return sum + LEGAL_AGENT_COST
+        if (role === 'LEGAL') return sum + LEGAL_AGENT_COST
         const cheapest = MARKET_CATALOG.filter((a) => a.category === role).sort((a, b) => a.monthlyCost - b.monthlyCost)[0]
         return sum + (cheapest?.monthlyCost ?? 5000)
       }, 0)
       return NextResponse.json({
-        status: "MISSING_RESOURCES",
+        status: 'MISSING_RESOURCES',
         missing_roles: missingRoles,
         estimated_cost: estimatedCost,
         plan: buildPlanPayload(),
-        message: `Agents requis : ${missingRoles.join(", ")}`,
+        message: `Agents requis : ${missingRoles.join(', ')}`,
       })
     }
 
-    if (mode === "simulate") {
+    if (mode === 'simulate') {
       return NextResponse.json({
-        status: "SIMULATED",
+        status: 'SIMULATED',
         plan: buildPlanPayload(),
       })
     }
 
-    // ——— EXECUTE : 1. INVENTAIRE — Comparer plan vs user_agents (IDs normalisés) ; si selectedAgentIds fourni, l'utiliser
+    // ——— EXECUTE : 1. INVENTAIRE
     const validCatalogIds = new Set(MARKET_CATALOG.map((c) => c.id.toLowerCase()))
     const catalogIdsFromPlan = new Set<string>()
     for (const m of sanitizedMissions) {
@@ -246,9 +262,9 @@ export async function POST(req: Request) {
     let nouveauxAgentsARecruterSet: Set<string>
     if (selectedAgentIds?.length) {
       const idsToRecruit = selectedAgentIds
-        .filter((idLower: any) => validCatalogIds.has(idLower) && !ownedAgentIds.has(idLower))
-        .map((idLower: any) => MARKET_CATALOG.find((c) => c.id.toLowerCase() === idLower)?.id)
-        .filter((id: any): id is string => !!id)
+        .filter((idLower: string) => validCatalogIds.has(idLower) && !ownedAgentIds.has(idLower))
+        .map((idLower: string) => MARKET_CATALOG.find((c) => c.id.toLowerCase() === idLower)?.id)
+        .filter((id: string | undefined): id is string => !!id)
       nouveauxAgentsARecruterSet = new Set(idsToRecruit)
     } else {
       nouveauxAgentsARecruterSet = new Set<string>()
@@ -260,39 +276,43 @@ export async function POST(req: Request) {
     }
     const nouveauxAgentsARecruter = [...nouveauxAgentsARecruterSet]
 
-    // ——— 2. FACTURATION — Débit recrutement (coût catalogue par agent) + coût opérationnel des missions (user_balance)
+    // ——— 2. FACTURATION ATOMIQUE
     const totalAgentCost = nouveauxAgentsARecruter.reduce((sum, catalogId) => {
       const entry = MARKET_CATALOG.find((c) => c.id.toLowerCase() === catalogId.toLowerCase())
       return sum + (entry?.monthlyCost ?? AGENT_COST)
     }, 0)
-    const missionCost =
-      Math.max(0, Number(projectData.totalCost ?? 0) || 0) ||
-      sanitizedMissions.reduce((s, m: any) => s + Math.max(0, Number(m.estimatedTokens ?? m.cost ?? 0) || 0), 0)
+    const missionCost = sanitizedMissions.reduce(
+      (s, m) => s + Math.max(0, Number(m.cost ?? 0) || 0),
+      0
+    )
     const totalToDebit = totalAgentCost + missionCost
 
-    // Débit total calculé
-
     if (totalToDebit > 0) {
-      const treasury = await getTreasury(supabaseAdmin, userId)
+      const treasury = await getTreasury(admin, userId)
       if (treasury < totalToDebit) {
         return NextResponse.json(
-          { error: "Fonds insuffisants pour le déploiement (recrutement + coût des missions)." },
+          { error: 'Fonds insuffisants pour le déploiement (recrutement + coût des missions).' },
           { status: 402 }
         )
       }
 
-      const debitResult = await debitTreasury(supabaseAdmin, userId, totalToDebit)
+      const debitResult = await debitTreasury(admin, userId, totalToDebit)
       if (!debitResult.ok) {
         return NextResponse.json(
-          { error: debitResult.error ?? "Fonds insuffisants pour le déploiement." },
+          { error: debitResult.error ?? 'Fonds insuffisants pour le déploiement.' },
           { status: 402 }
         )
       }
     }
 
-    // ——— 3. RECRUTEMENT SÉLECTIF — Assigner agents existants, insérer uniquement les nouveaux
-    let agentsMut = [...agents]
-    const agentIds = new Set(agents.map((a) => a.id))
+    const refundOnFailure = async () => {
+      if (totalToDebit > 0) {
+        await creditTreasury(admin, userId, totalToDebit)
+      }
+    }
+
+    // ——— 3. RECRUTEMENT SÉLECTIF
+    const agentsMut = [...agents]
     const sanitizedMut = [...sanitizedMissions]
 
     for (let i = 0; i < sanitizedMut.length; i++) {
@@ -306,11 +326,11 @@ export async function POST(req: Request) {
       const catalogIdLower = catalogAgent.id.toLowerCase()
       const hasInUserAgents = ownedAgentIds.has(catalogIdLower)
       const existingRow = agentByNameToRow[catalogAgent.name.toUpperCase()]
-      const hasInAgents = !!existingRow || agentsMut.some((a) => (a.name ?? "").toUpperCase() === catalogAgent.name.toUpperCase())
+      const hasInAgents = !!existingRow || agentsMut.some((a) => (a.name ?? '').toUpperCase() === catalogAgent.name.toUpperCase())
       const isDejaPossede = hasInUserAgents || hasInAgents
 
       if (isDejaPossede) {
-        const row = existingRow ?? agentsMut.find((a) => (a.name ?? "").toUpperCase() === catalogAgent.name.toUpperCase())
+        const row = existingRow ?? agentsMut.find((a) => (a.name ?? '').toUpperCase() === catalogAgent.name.toUpperCase())
         if (row && !m.assigned_agent_id) {
           sanitizedMut[i] = { ...m, assigned_agent_id: row.id, agent_name: catalogAgent.name }
         }
@@ -319,172 +339,137 @@ export async function POST(req: Request) {
 
       if (m.assigned_agent_id) continue
 
-      const { data: inserted } = await supabaseAdmin
-        .from("agents")
+      const { data: inserted } = await admin
+        .from('agents')
         .insert({
           user_id: userId,
           name: catalogAgent.name,
           role: catalogAgent.role,
-          status: "idle",
-          avatar_color: { MARKETING: "pink", TECH: "blue", SALES: "green", ADMIN: "slate", DATA: "cyan", ELITE: "yellow" }[catalogAgent.category] ?? "cyan",
+          status: 'idle',
+          avatar_color:
+            { MARKETING: 'pink', TECH: 'blue', SALES: 'green', ADMIN: 'slate', DATA: 'cyan', ELITE: 'yellow' }[
+              catalogAgent.category
+            ] ?? 'cyan',
           tasks_completed: 0,
           efficiency: 85,
         })
-        .select("id")
+        .select('id')
         .single()
 
       if (inserted?.id) {
         agentsMut.push({ id: inserted.id, name: catalogAgent.name, role: catalogAgent.role })
-        agentIds.add(inserted.id)
         agentByNameToRow[catalogAgent.name.toUpperCase()] = { id: inserted.id, name: catalogAgent.name, role: catalogAgent.role }
         sanitizedMut[i] = { ...m, assigned_agent_id: inserted.id, agent_name: catalogAgent.name }
       }
     }
 
-    const projectName = String(projectData.name ?? projectData.projectName ?? projectData.title ?? "Nouveau Projet").trim() || "Nouveau Projet"
-    const description = String(projectData.description ?? projectData.squadName ?? "Généré par SantarAI").trim() || null
+    const projectName =
+      String(projectData.name ?? projectData.projectName ?? projectData.title ?? 'Nouveau Projet').trim() ||
+      'Nouveau Projet'
+    const description = String(projectData.description ?? projectData.squadName ?? 'Généré par SantarAI').trim() || null
     const defaultDueDate = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
     const dueDate = (projectData.dueDate ?? projectData.due_date ?? defaultDueDate) as string
 
-    const { data: project, error: projectError } = await supabaseAdmin
-      .from("projects")
+    const { data: project, error: projectError } = await admin
+      .from('projects')
       .insert({
         user_id: userId,
         name: projectName,
         description: description ?? null,
-        status: "active",
+        status: 'active',
         progress: 0,
         due_date: dueDate ?? null,
       })
-      .select("id")
+      .select('id')
       .single()
 
     if (projectError || !project?.id) {
-      if (totalToDebit > 0) {
-        const current = await getTreasury(supabaseAdmin, userId)
-        await supabaseAdmin.from("user_balance").upsert(
-          { user_id: userId, treasury: current + totalToDebit, updated_at: new Date().toISOString() },
-          { onConflict: "user_id" }
-        )
-      }
+      await refundOnFailure()
       return NextResponse.json(
-        { error: `Échec création projet: ${projectError?.message ?? "Erreur inconnue"}` },
+        { error: `Échec création projet: ${projectError?.message ?? 'Erreur inconnue'}` },
         { status: 500 }
       )
     }
 
-    const missionsToInsert = sanitizedMut.map((m: any) => ({
+    const missionsToInsert = sanitizedMut.map((m) => ({
       user_id: userId,
       project_id: project.id,
       agent_id: m.assigned_agent_id ?? null,
       agent_name: m.agent_name ?? null,
-      title: String(m.title || "Mission sans titre").trim(),
-      status: "pending",
+      title: String(m.title || 'Mission sans titre').trim(),
+      status: 'pending',
       cost: Number.isNaN(m.cost) ? 0 : m.cost,
-      result_snippet: String(m.description ?? m.result_snippet ?? "Pas de description").trim(),
+      result_snippet: String(m.description ?? m.result_snippet ?? 'Pas de description').trim(),
     }))
 
-    let missionsData: { id: string; title: string | null; agent_id: string | null }[] | null = null
-    let missionsError: { message: string } | null = null
-    try {
-      const insertResult = await supabaseAdmin.from("missions").insert(missionsToInsert).select("id, title, agent_id")
-      missionsData = insertResult.data
-      missionsError = insertResult.error
-    } catch (error) {
-      console.error("CRASH INSERTION MISSION :", error)
-      if (totalToDebit > 0) {
-        const current = await getTreasury(supabaseAdmin, userId)
-        await supabaseAdmin.from("user_balance").upsert(
-          { user_id: userId, treasury: current + totalToDebit, updated_at: new Date().toISOString() },
-          { onConflict: "user_id" }
-        )
-      }
-      return NextResponse.json(
-        { error: `Insertion missions échouée: ${error instanceof Error ? error.message : String(error)}` },
-        { status: 500 }
-      )
-    }
+    const { data: missionsData, error: missionsError } = await admin
+      .from('missions')
+      .insert(missionsToInsert)
+      .select('id, title, agent_id')
+
     if (missionsError) {
-      if (totalToDebit > 0) {
-        const current = await getTreasury(supabaseAdmin, userId)
-        await supabaseAdmin.from("user_balance").upsert(
-          { user_id: userId, treasury: current + totalToDebit, updated_at: new Date().toISOString() },
-          { onConflict: "user_id" }
-        )
-      }
+      await refundOnFailure()
       return NextResponse.json({ error: `Insertion missions échouée: ${missionsError.message}` }, { status: 500 })
     }
     const insertedMissions = missionsData ?? []
 
+    // Toujours renseigner user_id et project_id sur les tâches (RLS + relais mission)
     const tasksToInsert = insertedMissions.map((mission, idx) => {
       const missionData = missionsToInsert[idx]
       const agentExists = mission.agent_id ? agentsMut.find((a) => a.id === mission.agent_id) : null
       const finalAgentId = agentExists ? agentExists.id : null
       return {
+        user_id: userId,
+        project_id: project.id,
         mission_id: mission.id,
         agent_id: finalAgentId,
-        title: mission.title || "Tâche",
+        title: mission.title || 'Tâche',
         description: missionData?.result_snippet ?? null,
-        status: "pending",
+        status: 'pending',
       }
     })
     if (tasksToInsert.length > 0) {
-      await supabaseAdmin.from("tasks").insert(tasksToInsert)
+      const { error: tasksErr } = await admin.from('tasks').insert(tasksToInsert)
+      if (tasksErr) {
+        console.error('[conductor] Insertion tasks échouée:', tasksErr.message)
+      }
     }
 
-    // Insert dans user_agents UNIQUEMENT : user_id + agent_id (même structure que recrutement individuel)
     if (nouveauxAgentsARecruter.length > 0) {
-      const rows: { user_id: string; agent_id: string }[] = nouveauxAgentsARecruter.map((agent_id) => ({
+      const rows = nouveauxAgentsARecruter.map((agent_id) => ({
         user_id: userId,
         agent_id: String(agent_id),
       }))
-      const { error: uaError } = await supabaseAdmin.from("user_agents").insert(rows)
-      if (uaError) {
-        if (uaError.code === "23505") {
-          for (const row of rows) {
-            const { error: singleErr } = await supabaseAdmin.from("user_agents").insert(row)
-            if (singleErr && singleErr.code !== "23505") {
-              console.error("Erreur complète Supabase (user_agents insert):", JSON.stringify(singleErr, null, 2))
-              if (totalToDebit > 0) {
-                const current = await getTreasury(supabaseAdmin, userId)
-                await supabaseAdmin.from("user_balance").upsert(
-                  { user_id: userId, treasury: current + totalToDebit, updated_at: new Date().toISOString() },
-                  { onConflict: "user_id" }
-                )
-              }
-              return NextResponse.json(
-                { error: `Insert user_agents échoué: ${singleErr.message} (code: ${singleErr.code ?? "?"})` },
-                { status: 400 }
-              )
-            }
-          }
-        } else {
-          console.error("Erreur complète Supabase (user_agents insert):", JSON.stringify(uaError, null, 2))
-          if (totalToDebit > 0) {
-            const current = await getTreasury(supabaseAdmin, userId)
-            await supabaseAdmin.from("user_balance").upsert(
-              { user_id: userId, treasury: current + totalToDebit, updated_at: new Date().toISOString() },
-              { onConflict: "user_id" }
+      const { error: uaError } = await admin.from('user_agents').insert(rows)
+      if (uaError && uaError.code === '23505') {
+        for (const row of rows) {
+          const { error: singleErr } = await admin.from('user_agents').insert(row)
+          if (singleErr && singleErr.code !== '23505') {
+            await refundOnFailure()
+            return NextResponse.json(
+              { error: `Insert user_agents échoué: ${singleErr.message}` },
+              { status: 400 }
             )
           }
-          return NextResponse.json(
-            { error: `Insert user_agents échoué: ${uaError.message} (code: ${uaError.code ?? "?"})` },
-            { status: 400 }
-          )
         }
+      } else if (uaError) {
+        await refundOnFailure()
+        return NextResponse.json(
+          { error: `Insert user_agents échoué: ${uaError.message}` },
+          { status: 400 }
+        )
       }
     }
 
     return NextResponse.json({
-      status: "CREATED",
+      status: 'CREATED',
       success: true,
       projectId: project.id,
       debitedAmount: totalToDebit,
     })
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Internal server error"
-    console.error("Conductor error:", error)
-    console.error("Erreur complète Supabase :", JSON.stringify(error, null, 2))
+    const message = error instanceof Error ? error.message : 'Internal server error'
+    console.error('[conductor] Error:', error)
     return NextResponse.json({ error: message }, { status: 500 })
   }
 }

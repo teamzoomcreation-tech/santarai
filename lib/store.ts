@@ -3,7 +3,7 @@ import { MARKET_CATALOG, type MarketAgent, type MarketCategory } from '@/lib/cat
 import type { Project } from '@/types'
 import { supabase } from '@/lib/supabase/client'
 import { getAgents } from '@/lib/supabase/database'
-import { getTreasury, debitTreasury, getPlan } from '@/lib/supabase/user-balance'
+import { getTreasury, getPlan } from '@/lib/supabase/user-balance'
 
 export type { MarketAgent, MarketCategory }
 export { MARKET_CATALOG } from '@/lib/catalog'
@@ -481,174 +481,77 @@ export const useDashboardStore = create<DashboardState>()((set, get) => ({
         const agentId = agentToBuy.id
         const price = agentToBuy.monthlyCost
 
-        const { data: { user } } = await supabase.auth.getUser()
-        if (!user) {
-          console.error('recruitAgent: utilisateur non connecté')
-          return 'ERROR'
-        }
-
-        // Vérifier inventaire : éviter doublon
         if (state.agents.some((a) => a.id === agentId)) return 'SUCCESS'
 
-        let debitResult: { ok: boolean; newBalance: number; error?: string }
         try {
-          // 1. Lire le solde actuel dans user_balance (source de vérité)
-          const currentTreasury = await getTreasury(supabase, user.id)
-          if (currentTreasury < price) {
-            const missing = Math.max(0, price - currentTreasury)
-            return { status: 'INSUFFICIENT_FUNDS', missing }
-          }
+          const res = await fetch('/api/agents/recruit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ agentId }),
+          })
+          const json = await res.json().catch(() => ({}))
 
-          // 2. Mettre à jour le solde (UPDATE user_balance) AVANT tout INSERT
-          debitResult = await debitTreasury(supabase, user.id, price)
-          if (!debitResult.ok) {
-            console.error('recruitAgent debitTreasury échec:', debitResult.error)
-            const missing = Math.max(0, price - (debitResult.newBalance ?? 0))
-            return { status: 'INSUFFICIENT_FUNDS', missing }
+          if (res.status === 402 || json.status === 'INSUFFICIENT_FUNDS') {
+            return { status: 'INSUFFICIENT_FUNDS', missing: Number(json.missing ?? price) }
           }
-
-          // 3. INSERT user_agents (inventaire utilisateur)
-          const { error: uaErr } = await supabase
-            .from('user_agents')
-            .insert({ user_id: user.id, agent_id: agentId })
-          if (uaErr && uaErr.code !== '23505') {
-            console.error('recruitAgent: Erreur user_agents INSERT', uaErr)
-            // Rollback : remettre le solde
-            const { error: rollbackErr } = await supabase.from('user_balance').upsert(
-              { user_id: user.id, treasury: debitResult.newBalance + price, updated_at: new Date().toISOString() },
-              { onConflict: 'user_id' }
-            )
-            if (rollbackErr) console.error('recruitAgent: Rollback treasury échoué', rollbackErr)
+          if (!res.ok || !json.ok) {
+            console.error('[recruitAgent] Erreur serveur:', json.error)
             return 'ERROR'
           }
-          const categoryToColor: Record<MarketCategory, string> = {
-            MARKETING: 'pink',
-            TECH: 'blue',
-            SALES: 'green',
-            ADMIN: 'slate',
-            DATA: 'cyan',
-            ELITE: 'yellow',
+
+          const newAgent: Agent = {
+            id: agentToBuy.id,
+            name: agentToBuy.name,
+            role: agentToBuy.role,
+            status: 'Standby',
+            currentTask: null,
+            progress: 0,
           }
-          // 4. INSERT agents (table conductor)
-          const { error: agentsErr } = await supabase
-            .from('agents')
-            .insert({
-              user_id: user.id,
-              name: agentToBuy.name,
-              role: agentToBuy.role,
-              status: 'idle',
-              avatar_color: categoryToColor[agentToBuy.category] || 'cyan',
-              tasks_completed: 0,
-              efficiency: 85,
-            })
-          if (agentsErr) {
-            console.error('recruitAgent: Erreur agents INSERT', agentsErr)
-            // Pas de rollback user_agents (23505 = déjà possédé). Rollback treasury seulement si besoin.
+          const debited = Number(json.debitedAmount ?? price)
+          const newLog: LogEntry = {
+            id: Date.now(),
+            time: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+            source: 'MARKET',
+            message: `Allocation ${newAgent.name} (-${debited} TK)`,
+            type: 'success',
           }
+          set({
+            tokens: typeof json.newBalance === 'number' ? json.newBalance : Math.max(0, state.tokens - debited),
+            agents: state.agents.some((a) => a.id === newAgent.id) ? state.agents : [...state.agents, newAgent],
+            logs: [newLog, ...state.logs].slice(0, 50),
+          })
+          if (debited > 0) {
+            get().addTransaction(debited, 'DEBIT', `Recrutement ${newAgent.name}`)
+          }
+          return 'SUCCESS'
         } catch (err) {
-          console.error('[recruitAgent] Exception Supabase:', err)
+          console.error('[recruitAgent] Erreur réseau:', err)
           return 'ERROR'
         }
-
-        // Vérification de sécurité : debitResult doit être défini avant mise à jour locale
-        if (!debitResult || !debitResult.ok) {
-          console.error('[recruitAgent] debitResult invalide avant mise à jour locale')
-          return 'ERROR'
-        }
-
-        // 5. Succès Supabase : mise à jour locale uniquement
-        const newAgent: Agent = {
-          id: agentToBuy.id,
-          name: agentToBuy.name,
-          role: agentToBuy.role,
-          status: 'Standby',
-          currentTask: null,
-          progress: 0,
-        }
-        const newLog: LogEntry = {
-          id: Date.now(),
-          time: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-          source: 'MARKET',
-          message: `Allocation ${newAgent.name} (-${price} TK)`,
-          type: 'success',
-        }
-        set({
-          tokens: debitResult.newBalance,
-          agents: [...state.agents, newAgent],
-          logs: [newLog, ...state.logs].slice(0, 50),
-        })
-        get().addTransaction(price, 'DEBIT', `Recrutement ${newAgent.name}`)
-
-        return 'SUCCESS'
       },
 
-      recruitTeam: async (agentIds, totalCost) => {
-        if (!agentIds?.length || totalCost < 0) {
-          return { ok: false, error: 'Paramètres invalides (agents ou coût manquant).' }
+      recruitTeam: async (agentIds, _totalCost) => {
+        if (!agentIds?.length) {
+          return { ok: false, error: 'Paramètres invalides (aucun agent spécifié).' }
         }
         const state = get()
-        const { data: { user } } = await supabase.auth.getUser()
-        if (!user) {
-          return { ok: false, error: 'Utilisateur non connecté.' }
-        }
         try {
-          const currentTreasury = await getTreasury(supabase, user.id)
-          if (currentTreasury < totalCost) {
-            return { ok: false, error: `Solde insuffisant (${currentTreasury} TK). Coût requis : ${totalCost} TK.` }
+          const res = await fetch('/api/agents/recruit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ agentIds }),
+          })
+          const json = await res.json().catch(() => ({}))
+
+          if (!res.ok || !json.ok) {
+            return { ok: false, error: json.error ?? 'Impossible de déployer cette équipe.' }
           }
-          const debitResult = await debitTreasury(supabase, user.id, totalCost)
-          if (!debitResult.ok) {
-            return { ok: false, error: debitResult.error ?? 'Impossible de débiter le solde.' }
-          }
-          const restoredTreasury = debitResult.newBalance + totalCost
-          const rollbackTreasury = async () => {
-            const { error: rollback } = await supabase.from('user_balance').upsert(
-              { user_id: user.id, treasury: restoredTreasury, updated_at: new Date().toISOString() },
-              { onConflict: 'user_id' }
-            )
-            if (rollback) console.error('recruitTeam: Rollback treasury échoué', rollback.message)
-          }
-          const agentsToInsert = agentIds.map((id) => MARKET_CATALOG.find((a) => a.id === id)).filter((a): a is MarketAgent => !!a)
-          if (agentsToInsert.length !== agentIds.length) {
-            const unknown = agentIds.find((id) => !MARKET_CATALOG.some((a) => a.id === id))
-            await rollbackTreasury()
-            return { ok: false, error: `Agent inconnu dans le catalogue : ${unknown ?? '?'}.` }
-          }
-          const categoryToColor: Record<MarketCategory, string> = {
-            MARKETING: 'pink',
-            TECH: 'blue',
-            SALES: 'green',
-            ADMIN: 'slate',
-            DATA: 'cyan',
-            ELITE: 'yellow',
-          }
-          const { error: uaErr } = await supabase
-            .from('user_agents')
-            .insert(agentIds.map((id) => ({ user_id: user.id, agent_id: id })))
-          if (uaErr) {
-            await rollbackTreasury()
-            const msg = uaErr.code === '23505'
-              ? 'Un ou plusieurs de ces agents sont déjà dans votre équipe.'
-              : (uaErr.message ?? 'Erreur lors de l’insertion user_agents.')
-            return { ok: false, error: msg }
-          }
-          const { error: agentsErr } = await supabase.from('agents').insert(
-            agentsToInsert.map((a) => ({
-              user_id: user.id,
-              name: a.name,
-              role: a.role,
-              status: 'idle',
-              avatar_color: categoryToColor[a.category] || 'cyan',
-              tasks_completed: 0,
-              efficiency: 85,
-            }))
-          )
-          if (agentsErr) {
-            await rollbackTreasury()
-            return { ok: false, error: agentsErr.message ?? 'Erreur lors de l’insertion agents.' }
-          }
+
+          const recruited: Array<{ id: string; name: string; role: string }> = Array.isArray(json.recruitedAgents)
+            ? json.recruitedAgents
+            : []
           const existingIds = new Set(state.agents.map((a) => a.id))
-          const newAgents: Agent[] = agentsToInsert
+          const newAgents: Agent[] = recruited
             .filter((a) => !existingIds.has(a.id))
             .map((a) => ({
               id: a.id,
@@ -658,19 +561,22 @@ export const useDashboardStore = create<DashboardState>()((set, get) => ({
               currentTask: null,
               progress: 0,
             }))
+          const debited = Number(json.debitedAmount ?? 0)
           const newLog: LogEntry = {
             id: Date.now(),
             time: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
             source: 'MARKET',
-            message: `Équipe déployée (${newAgents.length} agent(s), -${totalCost} TK)`,
+            message: `Équipe déployée (${newAgents.length} agent(s), -${debited} TK)`,
             type: 'success',
           }
           set({
-            tokens: debitResult.newBalance,
+            tokens: typeof json.newBalance === 'number' ? json.newBalance : Math.max(0, state.tokens - debited),
             agents: [...state.agents, ...newAgents],
             logs: [newLog, ...state.logs].slice(0, 50),
           })
-          get().addTransaction(totalCost, 'DEBIT', `Déploiement équipe (${newAgents.length} agent(s))`)
+          if (debited > 0) {
+            get().addTransaction(debited, 'DEBIT', `Déploiement équipe (${newAgents.length} agent(s))`)
+          }
           return { ok: true }
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : 'Erreur inconnue lors du déploiement.'

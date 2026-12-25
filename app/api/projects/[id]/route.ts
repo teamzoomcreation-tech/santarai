@@ -1,44 +1,25 @@
-import { createServerClient } from '@supabase/ssr'
-import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
+import { requireAuthenticatedUser } from '@/lib/supabase/api-auth'
 
 export async function DELETE(
   _req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
+    const auth = await requireAuthenticatedUser()
+    if (auth.error) return auth.error
+    const { user, supabase } = auth
+
     const { id: projectId } = await params
     if (!projectId?.trim()) {
       return NextResponse.json({ error: 'Project ID required' }, { status: 400 })
     }
 
-    const cookieStore = await cookies()
-    const supabase = createServerClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-      {
-        cookies: {
-          getAll() {
-            return cookieStore.getAll()
-          },
-          setAll(cookiesToSet) {
-            try {
-              cookiesToSet.forEach(({ name, value, options }) =>
-                cookieStore.set(name, value, options)
-              )
-            } catch {
-              // ignore
-            }
-          },
-        },
-      }
-    )
-
-    // Correction : Suppression par ID uniquement (pour permettre le nettoyage en mode test)
     const { error: deleteError } = await supabase
       .from('projects')
       .delete()
-      .eq('id', projectId);
+      .eq('id', projectId.trim())
+      .eq('user_id', user.id)
 
     if (deleteError) {
       console.error('Delete project error:', deleteError)

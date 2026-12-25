@@ -1,20 +1,16 @@
 /**
  * Gestion de la trésorerie utilisateur (table user_balance).
- * Utilisé par le Conductor pour le déploiement de missions.
- * Requiert que la migration 20250628_user_balance.sql soit exécutée.
- *
- * Upsert silencieux : si l'utilisateur n'a pas de ligne (nouveau, ex. Google OAuth),
- * on crée automatiquement la ligne avec 25 000 TK sans erreur console.
+ * Lecture sécurisée par RLS côté client ; toute mutation (débit / crédit / plan)
+ * doit passer côté serveur via service_role et les RPC atomiques Postgres.
  */
 
-import type { SupabaseClient } from "@supabase/supabase-js"
+import type { SupabaseClient } from '@supabase/supabase-js'
 
 export type PlanTier = 'FREE' | 'STARTER' | 'PRO' | 'ENTERPRISE'
 
-const DEFAULT_TREASURY = 25_000 // Freemium : solde initial nouveaux utilisateurs
+const DEFAULT_TREASURY = 25_000
 const DEFAULT_PLAN: PlanTier = 'FREE'
 
-// Tokens crédités à l'achat de chaque plan
 export const PLAN_TOKENS: Record<PlanTier, number> = {
   FREE: 25_000,
   STARTER: 500_000,
@@ -25,34 +21,19 @@ export const PLAN_TOKENS: Record<PlanTier, number> = {
 export async function getTreasury(supabase: SupabaseClient, userId: string): Promise<number> {
   try {
     const { data, error } = await supabase
-      .from("user_balance")
-      .select("treasury")
-      .eq("user_id", userId)
+      .from('user_balance')
+      .select('treasury')
+      .eq('user_id', userId)
       .maybeSingle()
 
     if (!error && data) {
       return Number(data.treasury ?? DEFAULT_TREASURY)
     }
 
-    // Nouvel utilisateur — créer la ligne avec le solde FREE
-    const { error: upsertError } = await supabase
-      .from("user_balance")
-      .upsert(
-        { user_id: userId, treasury: DEFAULT_TREASURY, plan: DEFAULT_PLAN, updated_at: new Date().toISOString() },
-        { onConflict: "user_id" }
-      )
-
-    if (upsertError) {
-      console.error("[getTreasury] Upsert user_balance échoué:", {
-        code: upsertError.code,
-        message: upsertError.message,
-        userId,
-      })
-    }
     return DEFAULT_TREASURY
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err)
-    console.error("[getTreasury] Exception:", msg)
+    console.error('[getTreasury] Exception:', msg)
     return DEFAULT_TREASURY
   }
 }
@@ -64,9 +45,9 @@ export async function getTreasury(supabase: SupabaseClient, userId: string): Pro
 export async function getPlan(supabase: SupabaseClient, userId: string): Promise<PlanTier> {
   try {
     const { data, error } = await supabase
-      .from("user_balance")
-      .select("plan")
-      .eq("user_id", userId)
+      .from('user_balance')
+      .select('plan')
+      .eq('user_id', userId)
       .maybeSingle()
 
     if (!error && data && data.plan) {
@@ -79,56 +60,65 @@ export async function getPlan(supabase: SupabaseClient, userId: string): Promise
 }
 
 /**
+ * Crédite atomiquement la trésorerie (côté serveur / service_role uniquement).
+ */
+export async function creditTreasury(
+  supabaseAdmin: SupabaseClient,
+  userId: string,
+  amount: number
+): Promise<{ ok: boolean; newBalance: number; error?: string }> {
+  try {
+    const { data, error } = await supabaseAdmin.rpc('credit_treasury_atomic', {
+      p_user_id: userId,
+      p_amount: Math.max(0, Math.round(amount)),
+    })
+
+    if (error) {
+      console.error('[creditTreasury] RPC error:', error.message)
+      return { ok: false, newBalance: 0, error: error.message }
+    }
+    return { ok: true, newBalance: Number(data ?? 0) }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    console.error('[creditTreasury] Exception:', msg)
+    return { ok: false, newBalance: 0, error: msg }
+  }
+}
+
+/**
  * Met à jour le plan d'abonnement ET crédite les tokens correspondants.
- * Utilisé UNIQUEMENT par le webhook Stripe (côté serveur, service role).
- * Gère gracieusement l'absence de la colonne plan (migration non encore appliquée).
+ * Utilisé UNIQUEMENT côté serveur (service_role).
  */
 export async function setPlan(
-  supabase: SupabaseClient,
+  supabaseAdmin: SupabaseClient,
   userId: string,
   plan: PlanTier,
   tokensToAdd: number
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    const current = await getTreasury(supabase, userId)
-    const newBalance = current + tokensToAdd
+    const creditRes = await creditTreasury(supabaseAdmin, userId, tokensToAdd)
+    if (!creditRes.ok) {
+      return { ok: false, error: creditRes.error }
+    }
 
-    // Tentative avec colonne plan (migration appliquée)
-    const { error } = await supabase
-      .from("user_balance")
-      .upsert(
-        {
-          user_id: userId,
-          treasury: newBalance,
-          plan,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "user_id" }
-      )
+    const { error } = await supabaseAdmin
+      .from('user_balance')
+      .update({ plan, updated_at: new Date().toISOString() })
+      .eq('user_id', userId)
 
     if (error) {
-      // Fallback : si la colonne plan n'existe pas encore (migration non appliquée)
-      // on met quand même les tokens à jour
       if (error.message?.includes('plan') || error.code === '42703') {
-        console.warn("[setPlan] Colonne plan manquante — mise à jour treasury uniquement. Appliquer la migration SQL.")
-        const { error: fallbackError } = await supabase
-          .from("user_balance")
-          .upsert(
-            { user_id: userId, treasury: newBalance, updated_at: new Date().toISOString() },
-            { onConflict: "user_id" }
-          )
-        if (fallbackError) {
-          return { ok: false, error: fallbackError.message }
-        }
-        return { ok: true } // tokens crédités, plan non persisté
+        console.warn('[setPlan] Colonne plan manquante — tokens crédités sans mise à jour plan.')
+        return { ok: true }
       }
-      console.error("[setPlan] Erreur upsert user_balance:", error.message)
+      console.error('[setPlan] Erreur update plan:', error.message)
       return { ok: false, error: error.message }
     }
     return { ok: true }
-  } catch (err: any) {
-    console.error("[setPlan] Exception:", err?.message ?? err)
-    return { ok: false, error: err?.message ?? "Erreur inconnue" }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Erreur inconnue'
+    console.error('[setPlan] Exception:', msg)
+    return { ok: false, error: msg }
   }
 }
 
@@ -136,40 +126,45 @@ export async function ensureAndGetTreasury(supabase: SupabaseClient, userId: str
   return getTreasury(supabase, userId)
 }
 
+/**
+ * Débite atomiquement la trésorerie (côté serveur / service_role uniquement).
+ * Empêche les race conditions et les soldes négatifs.
+ */
 export async function debitTreasury(
-  supabase: SupabaseClient,
+  supabaseAdmin: SupabaseClient,
   userId: string,
   amount: number
 ): Promise<{ ok: boolean; newBalance: number; error?: string }> {
   try {
-    const current = await getTreasury(supabase, userId)
-    const newBalance = Math.max(0, current - amount)
-
-    if (current < amount) {
-      console.error("[debitTreasury] Fonds insuffisants:", { current, amount, userId })
-      return { ok: false, newBalance: current, error: "Fonds insuffisants" }
+    const safeAmount = Math.max(0, Math.round(amount))
+    if (safeAmount === 0) {
+      const current = await getTreasury(supabaseAdmin, userId)
+      return { ok: true, newBalance: current }
     }
 
-    const { error } = await supabase
-      .from("user_balance")
-      .upsert(
-        { user_id: userId, treasury: newBalance, updated_at: new Date().toISOString() },
-        { onConflict: "user_id" }
-      )
+    const { data, error } = await supabaseAdmin.rpc('debit_treasury_atomic', {
+      p_user_id: userId,
+      p_amount: safeAmount,
+    })
 
     if (error) {
-      console.error("[debitTreasury] Erreur upsert user_balance:", {
-        error: error.message,
-        code: error.code,
-        details: error.details,
-        userId,
-        newBalance,
-      })
-      return { ok: false, newBalance: current, error: error.message }
+      console.error('[debitTreasury] RPC error:', error.message)
+      return { ok: false, newBalance: 0, error: error.message }
     }
-    return { ok: true, newBalance }
-  } catch (err: any) {
-    console.error("[debitTreasury] Exception:", err?.message ?? err)
-    return { ok: false, newBalance: 0, error: err?.message ?? "Erreur inconnue" }
+
+    const row = Array.isArray(data) ? data[0] : data
+    if (!row || !row.ok) {
+      return {
+        ok: false,
+        newBalance: Number(row?.new_balance ?? 0),
+        error: 'Fonds insuffisants',
+      }
+    }
+
+    return { ok: true, newBalance: Number(row.new_balance ?? 0) }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Erreur inconnue'
+    console.error('[debitTreasury] Exception:', msg)
+    return { ok: false, newBalance: 0, error: msg }
   }
 }

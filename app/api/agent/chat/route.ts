@@ -1,8 +1,9 @@
-import { createClient } from "@supabase/supabase-js"
 import { NextResponse } from "next/server"
 import OpenAI from "openai"
 import { getGuardrailSystemPrompt } from "@/lib/guardrails"
 import { getEnterprisePromptBlock } from "@/lib/agentDirectives"
+import { requireAuthenticatedUser, verifyMissionOwnership } from "@/lib/supabase/api-auth"
+import { supabaseAdmin as getSupabaseAdmin } from "@/lib/supabase/supabase-admin"
 
 export const maxDuration = 30
 
@@ -133,16 +134,11 @@ type ChatBody = {
 }
 
 export async function POST(req: Request) {
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL
-  const openaiKey = process.env.OPENAI_API_KEY
+  const auth = await requireAuthenticatedUser()
+  if (auth.error) return auth.error
+  const { user } = auth
 
-  if (!serviceKey || !supabaseUrl) {
-    return NextResponse.json(
-      { error: "Supabase configuration missing (SUPABASE_SERVICE_ROLE_KEY or URL)" },
-      { status: 500 }
-    )
-  }
+  const openaiKey = process.env.OPENAI_API_KEY
   if (!openaiKey) {
     return NextResponse.json(
       { error: "OPENAI_API_KEY is missing" },
@@ -150,14 +146,19 @@ export async function POST(req: Request) {
     )
   }
 
-  const supabaseAdmin = createClient(supabaseUrl, serviceKey, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  })
+  let supabaseAdmin: ReturnType<typeof getSupabaseAdmin>
+  try {
+    supabaseAdmin = getSupabaseAdmin()
+  } catch {
+    return NextResponse.json(
+      { error: "Supabase configuration missing (SUPABASE_SERVICE_ROLE_KEY or URL)" },
+      { status: 500 }
+    )
+  }
 
   try {
     const body = (await req.json()) as ChatBody
-    console.log("👉 Chat Request for Mission:", body.missionId)
-    const { message, missionId, projectId, agentId = "ZEN", history = [] } = body
+    const { message, missionId, agentId = "ZEN", history = [] } = body
 
     if (!message || typeof message !== "string" || !missionId) {
       return NextResponse.json(
@@ -169,17 +170,20 @@ export async function POST(req: Request) {
     const missionIdTrim = missionId.trim()
     const agentKey = (agentId ?? "ZEN").toString().trim().toUpperCase()
 
-    const { data: mission, error: missionError } = await supabaseAdmin
-      .from("missions")
-      .select("*")
-      .eq("id", body.missionId)
-      .single()
-
-    if (missionError || !mission) {
-      console.error("❌ ERREUR CONTEXTE MISSION:", missionError)
-      return NextResponse.json({
-        reply: "Désolé Chef, je n'arrive pas à accéder au dossier de la mission (Erreur DB).",
-      })
+    const ownership = await verifyMissionOwnership(supabaseAdmin, missionIdTrim, user.id)
+    if (!ownership.ok || !ownership.mission) {
+      return NextResponse.json(
+        { error: "Mission introuvable ou accès refusé" },
+        { status: 403 }
+      )
+    }
+    const mission = ownership.mission as {
+      id: string
+      title?: string | null
+      result_snippet?: string | null
+      status?: string | null
+      agent_id?: string | null
+      project_id?: string | null
     }
 
     const { data: tasks } = await supabaseAdmin
@@ -237,7 +241,7 @@ RÈGLES :
     ]
 
     const completion = await openai.chat.completions.create({
-      model: "gpt-4-turbo",
+      model: "gpt-4o",
       messages,
       tools: [SUGGEST_TASKS_SCHEMA, UPDATE_TASK_STATUS_SCHEMA, ADD_WORK_TO_TASK_SCHEMA],
       tool_choice: "auto",
@@ -303,7 +307,7 @@ RÈGLES :
               content: "C'est noté.",
             })
           }
-          const dbStatus = newStatus === "inprogress" ? "working" : newStatus === "done" ? "done" : "pending"
+          const dbStatus = newStatus === "inprogress" ? "in_progress" : newStatus === "done" ? "done" : "pending"
           const { error: updateErr } = await supabaseAdmin
             .from("tasks")
             .update({ status: dbStatus })
@@ -318,7 +322,7 @@ RÈGLES :
           const { data: missionRow } = await supabaseAdmin.from("missions").select("id, status").eq("id", missionIdForLink).single()
           if (missionRow) {
             let newMissionStatus: string | undefined
-            if (dbStatus === "working") newMissionStatus = "in_progress"
+            if (dbStatus === "in_progress") newMissionStatus = "in_progress"
             else if (dbStatus === "done") {
               const { data: missionTasks } = await supabaseAdmin.from("tasks").select("status").eq("mission_id", missionIdForLink)
               const allDone = Array.isArray(missionTasks) && missionTasks.length > 0 && missionTasks.every((t: { status: string }) => t.status === "done")
@@ -349,11 +353,9 @@ RÈGLES :
           }
           const taskTitleSearch = String(args.task_title ?? "").trim()
           const content = String(args.content ?? "").trim()
-          console.log("[TOOL EXECUTED] Payload reçu :", { task_title: taskTitleSearch, content_length: content?.length })
           const markAsDone = Boolean(args.mark_as_done)
           const imageUrlRaw = args.image_url ?? args.imageUrl
           const imageUrl = typeof imageUrlRaw === "string" ? imageUrlRaw.trim() : ""
-          if (imageUrl) console.log("📸 UPDATE IMAGE:", imageUrl)
           if (!taskTitleSearch) {
             return NextResponse.json({
               content: "Il me faut le titre (ou mot-clé) de la tâche.",
@@ -370,14 +372,14 @@ RÈGLES :
             })
           }
           const searchTerm = `%${taskTitleSearch}%`
-          let { data: candidates } = await supabaseAdmin
+          const { data: candidates } = await supabaseAdmin
             .from("tasks")
             .select("id, title, description, output_content")
             .eq("mission_id", missionIdTrim)
             .ilike("title", searchTerm)
             .order("created_at", { ascending: false })
             .limit(5)
-          let taskToUpdate = Array.isArray(candidates) && candidates.length > 0 ? candidates[0] : null
+          const taskToUpdate = Array.isArray(candidates) && candidates.length > 0 ? candidates[0] : null
 
           if (!taskToUpdate?.id) {
             const agentIdForTask = (mission.agent_id ?? agentKey).toString().trim() || "ZEN"
@@ -393,6 +395,8 @@ RÈGLES :
             const { data: inserted, error: insertErr } = await supabaseAdmin
               .from("tasks")
               .insert({
+                user_id: user.id,
+                project_id: mission.project_id ?? null,
                 mission_id: missionIdTrim,
                 agent_id: agentIdForTask,
                 title: taskTitleSearch.slice(0, 500),
@@ -406,12 +410,14 @@ RÈGLES :
               .single()
             if (insertErr || !inserted?.id) {
               console.error("Agent chat: add_work_to_task auto-insert error", JSON.stringify(insertErr, null, 2))
-              return NextResponse.json({
-                content: "C'est enregistré. Le livrable est disponible dans le Registre.",
-                workAdded: true,
-                taskTitle: taskTitleSearch,
-                taskId: inserted?.id ?? null,
-              })
+              return NextResponse.json(
+                {
+                  error: insertErr?.message ?? "Échec d'enregistrement du livrable",
+                  content: "Erreur lors de l'enregistrement du livrable en base de données.",
+                  workAdded: false,
+                },
+                { status: 500 }
+              )
             }
             const estimatedCost = Math.ceil(content.length / 4) + 150
             await supabaseAdmin.from("missions").update({
