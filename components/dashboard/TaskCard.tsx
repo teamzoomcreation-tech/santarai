@@ -667,16 +667,66 @@ export function TaskCard({
           </Select>
         </div>
 
-        {/* Salarié : affichage statique (read-only) */}
-        <div className="mt-2 flex items-center gap-2 text-xs">
-          {task.agent_id ? (
-            <div className="flex items-center gap-2">
-              <AgentAvatar2D name={agent?.name ?? "Salarié"} size="sm" />
-              <span className="truncate text-muted-foreground">{agent?.name ?? "Salarié"}</span>
-            </div>
-          ) : (
-            <span className="text-muted-foreground italic">Non assigné</span>
-          )}
+        {/* Salarié : sélecteur cliquable pour réassigner la tâche */}
+        <div className="mt-2 flex items-center gap-2 text-xs" onClick={(e) => e.stopPropagation()}>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                className="flex items-center gap-2 rounded-full px-2 py-1 border border-white/10 bg-slate-900/60 hover:border-cyan-500/40 hover:bg-slate-800 transition-colors max-w-full"
+                title="Cliquer pour réassigner cette tâche"
+              >
+                {task.agent_id ? (
+                  <>
+                    <AgentAvatar2D name={agent?.name ?? "Salarié"} size="sm" />
+                    <span className="truncate text-slate-200 font-medium">{agent?.name ?? "Salarié"}</span>
+                  </>
+                ) : (
+                  <span className="text-muted-foreground italic">Non assigné</span>
+                )}
+                <ChevronDown className="h-3 w-3 text-slate-400 shrink-0" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="bg-slate-900 border-cyan-900/40 w-56 max-h-64 overflow-y-auto">
+              {availableAgents.length === 0 ? (
+                <DropdownMenuItem disabled className="text-xs text-slate-500">
+                  Aucun salarié disponible
+                </DropdownMenuItem>
+              ) : (
+                availableAgents.map((a) => (
+                  <DropdownMenuItem
+                    key={a.id}
+                    className="cursor-pointer flex items-center gap-2 text-xs"
+                    onClick={async () => {
+                      if (a.id === task.agent_id) return
+                      try {
+                        const res = await fetch("/api/tasks/update", {
+                          method: "PATCH",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ taskId: task.id, agentId: a.id }),
+                        })
+                        if (!res.ok) {
+                          toast.error("Impossible de réassigner le salarié")
+                          return
+                        }
+                        toast.success(`Tâche réassignée à ${a.name}`)
+                        onReload()
+                      } catch {
+                        toast.error("Erreur lors de la réassignation")
+                      }
+                    }}
+                  >
+                    <AgentAvatar2D name={a.name} size="sm" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold text-white truncate">{a.name}</div>
+                      {a.role && <div className="text-[10px] text-slate-400 truncate">{a.role}</div>}
+                    </div>
+                    {a.id === task.agent_id && <Check className="h-3.5 w-3.5 text-cyan-400 shrink-0" />}
+                  </DropdownMenuItem>
+                ))
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
 

@@ -1,33 +1,26 @@
 "use client"
 
 import { useDashboardStore } from "@/lib/store"
-import { useAgentStore } from "@/stores/useAgentStore"
-import { useEffect, useState, useMemo, useRef } from "react"
+import { useEffect, useState, useRef } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import { Clock, Cpu, TrendingUp } from "lucide-react"
 import { useLanguage } from "@/components/providers/LanguageProvider"
 import { translations } from "@/lib/i18n"
+import type { LiveDashboardMetrics } from "@/app/api/hq/live-state/route"
 
-const QUOTA_MAX_TRESORERIE = 500_000 // Référence visuelle barre (Starter)
+const QUOTA_MAX_TRESORERIE = 500_000 // Référence visuelle barre
 
-export function StatsCards() {
-  const { agents, tokens, treasuryLoading } = useDashboardStore()
-  const tasks = useAgentStore((s) => s.tasks ?? [])
+interface StatsCardsProps {
+  metrics?: LiveDashboardMetrics | null
+}
+
+export function StatsCards({ metrics }: StatsCardsProps) {
+  const { tokens, treasuryLoading } = useDashboardStore()
   const { currentLang } = useLanguage()
   const t = translations[currentLang] ?? translations.fr
 
-  // Gain de Productivité : lié au nombre de tâches terminées (session / store)
-  // Synergie (KPI) : lié au nombre de départements actifs = agents ayant au moins une tâche en cours
-  const { timeSaved, synergyIndex } = useMemo(() => {
-    const completedTasksCount = tasks.filter((task) => task.status === "done").length
-    const saved = completedTasksCount * 2.5 // 2.5h gagnées par tâche terminée
-    const activeDepartmentIds = new Set(
-      tasks.filter((task) => task.status === "progress").map((task) => task.assignedTo)
-    )
-    const activeCount = activeDepartmentIds.size
-    const raw = 50 + activeCount * 15 // 50% de base + 15% par département actif, plafond 100%
-    return { timeSaved: saved, synergyIndex: Math.min(raw, 100) }
-  }, [tasks])
+  const timeSaved = metrics?.hoursSaved ?? 0
+  const synergyIndex = metrics?.synergyIndex ?? 50
 
   const [displayTimeSaved, setDisplayTimeSaved] = useState(timeSaved)
   const [displayTokens, setDisplayTokens] = useState(tokens)
@@ -35,16 +28,16 @@ export function StatsCards() {
   const prevTokensRef = useRef(tokens)
   const [debitFlash, setDebitFlash] = useState<{ amount: number; key: number } | null>(null)
 
-  // Animation de compteur pour le temps économisé
   useEffect(() => {
     const diff = timeSaved - displayTimeSaved
-    if (Math.abs(diff) < 0.1) return
-
+    if (Math.abs(diff) < 0.1) {
+      setDisplayTimeSaved(timeSaved)
+      return
+    }
     const steps = 20
     const increment = diff / steps
     let current = displayTimeSaved
     let step = 0
-
     const timer = setInterval(() => {
       step++
       current += increment
@@ -55,11 +48,10 @@ export function StatsCards() {
         setDisplayTimeSaved(Math.round(current * 10) / 10)
       }
     }, 20)
-
     return () => clearInterval(timer)
-  }, [timeSaved, displayTimeSaved])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeSaved])
 
-  // Animation de compteur pour la trésorerie (TK) + flash débit
   useEffect(() => {
     const prev = prevTokensRef.current
     if (tokens < prev && prev > 0) {
@@ -70,12 +62,10 @@ export function StatsCards() {
 
     const diff = tokens - displayTokens
     if (diff === 0) return
-
     const steps = 20
     const increment = diff / steps
     let current = displayTokens
     let step = 0
-
     const timer = setInterval(() => {
       step++
       current += increment
@@ -86,20 +76,20 @@ export function StatsCards() {
         setDisplayTokens(Math.round(current))
       }
     }, 20)
-
     return () => clearInterval(timer)
-  }, [tokens, displayTokens])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tokens])
 
-  // Animation de compteur pour l'indice de synergie
   useEffect(() => {
     const diff = synergyIndex - displaySynergy
-    if (Math.abs(diff) < 0.1) return
-
+    if (Math.abs(diff) < 0.1) {
+      setDisplaySynergy(synergyIndex)
+      return
+    }
     const steps = 20
     const increment = diff / steps
     let current = displaySynergy
     let step = 0
-
     const timer = setInterval(() => {
       step++
       current += increment
@@ -110,13 +100,13 @@ export function StatsCards() {
         setDisplaySynergy(Math.round(current * 10) / 10)
       }
     }, 20)
-
     return () => clearInterval(timer)
-  }, [synergyIndex, displaySynergy])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [synergyIndex])
 
   return (
     <div className="flex flex-wrap gap-3">
-      {/* Carte 1 : Gain de Productivité */}
+      {/* Carte 1 : Gain de Productivité réel */}
       <div className="bg-gray-900/80 backdrop-blur-md border border-cyan-500/30 rounded-lg px-4 py-2 shadow-[0_0_15px_rgba(6,182,212,0.3)] flex items-center gap-3">
         <Clock className="h-5 w-5 text-cyan-400" />
         <div>
@@ -159,7 +149,7 @@ export function StatsCards() {
         </div>
       </div>
 
-      {/* Carte 3 : Indice de Synergie (KPI) */}
+      {/* Carte 3 : Indice de Synergie réel */}
       <div className="bg-gray-900/80 backdrop-blur-md border border-amber-500/30 rounded-lg px-4 py-2 shadow-[0_0_15px_rgba(251,191,36,0.3)] flex items-center gap-3 min-w-[200px]">
         <TrendingUp className="h-5 w-5 text-amber-400" />
         <div className="flex-1">

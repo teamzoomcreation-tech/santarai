@@ -238,6 +238,31 @@ export async function runAutonomousAgent(
           .join('\n\n---\n\n')}\n=== FIN TRAVAUX PRÉCÉDENTS ===`
       : ''
 
+  // Charger les connecteurs externes sortants actifs (Slack, Discord, Zapier, Make, n8n, Webhook)
+  let activeConnectors: Array<{ id: string; name: string; provider: string }> = []
+  try {
+    const { data: connRows } = await admin
+      .from('user_connectors')
+      .select('id, name, provider')
+      .eq('user_id', userId)
+      .eq('is_active', true)
+      .neq('provider', 'inbound_webhook')
+    activeConnectors = (connRows ?? []).map((c) => ({
+      id: String(c.id),
+      name: String(c.name),
+      provider: String(c.provider),
+    }))
+  } catch {
+    activeConnectors = []
+  }
+
+  const connectorsBlock =
+    activeConnectors.length > 0
+      ? `CONNECTEURS EXTERNES ACTIFS DE L'ENTREPRISE :\n${activeConnectors
+          .map((c) => `- ${c.name} (provider: ${c.provider}, connectorId: ${c.id})`)
+          .join('\n')}\nPour envoyer une notification, rapport ou message vers l'un de ces outils (ou préparer un brouillon email / post social), UTILISE OBLIGATOIREMENT l'outil propose_external_action. Aucune action externe n'est envoyée sans la validation en 1 clic du PDG.`
+      : `ACTIONS EXTERNES (VALIDATION PDG) : Si la tâche implique d'envoyer un email, une notification Slack/Discord, un webhook ou de publier un post, utilise propose_external_action pour placer le brouillon prêt à valider dans la file d'approbation du PDG.`
+
   const enterpriseBlock = getEnterprisePromptBlock(canonicalId ?? agentIdentifier ?? undefined)
   const guardrail = getGuardrailSystemPrompt(canonicalId ?? agentIdentifier ?? undefined)
   const toolGuidance = getToolGuidance(canonicalId)
@@ -247,8 +272,9 @@ export async function runAutonomousAgent(
     enterpriseBlock,
     brain.promptBlock,
     toolGuidance,
+    connectorsBlock,
     `Tu es un salarié autonome d'élite de l'entreprise virtuelle SantarAI (Rôle : ${agentRole ?? 'Expert'}).
-Tu opères en mode "Productivité Réelle" : tu disposes d'outils concrets (recherche web live, lecture de pages, mémoire interne, génération d'images HD, création de fichiers Excel/CSV/HTML/Code).
+Tu opères en mode "Productivité Réelle" : tu disposes d'outils concrets (recherche web live, lecture de pages, mémoire interne, génération d'images HD, création de fichiers Excel/CSV/HTML/Code, proposition d'actions externes soumises à validation PDG).
 Utilise les outils pertinents AVANT de rédiger ton livrable final afin que ton travail repose sur de vraies données et produise de vrais fichiers prêts à l'emploi.
 
 RÈGLES DE LIVRAISON FINALE :
@@ -270,7 +296,7 @@ RÈGLES DE LIVRAISON FINALE :
 
   const userPrompt = `${taskTitle ? `TÂCHE : ${taskTitle}\n\n` : ''}CONSIGNE :\n${instruction}${chainingSection}`
 
-  // Définition des 5 vrais outils AI SDK v6
+  // Définition des 6 vrais outils AI SDK v6
   const agentTools = {
     search_web: tool({
       description:
@@ -513,6 +539,100 @@ RÈGLES DE LIVRAISON FINALE :
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Erreur création fichier'
+          await finishStep(step, 'error', msg)
+          return { error: msg }
+        }
+      },
+    }),
+
+    propose_external_action: tool({
+      description:
+        "Prépare une action externe (notification Slack/Discord, envoi Webhook Zapier/Make/n8n, brouillon email ou post social) et la place dans la file de validation en 1 clic du PDG. N'envoie jamais rien sans accord explicite du PDG.",
+      inputSchema: z.object({
+        actionType: z.enum([
+          'send_slack',
+          'send_discord',
+          'send_webhook',
+          'send_email_draft',
+          'publish_post',
+        ]),
+        title: z.string().min(3).max(160).describe("Objet ou titre clair de l'action proposée"),
+        message: z.string().min(10).max(4000).describe('Contenu exact prêt à envoyer ou publier'),
+        connectorId: z
+          .string()
+          .optional()
+          .describe("UUID d'un connecteur externe actif (optionnel)"),
+        recipient: z
+          .string()
+          .optional()
+          .describe('Destinataire cible (canal, email ou réseau social)'),
+      }),
+      execute: async ({ actionType, title, message, connectorId, recipient }) => {
+        toolsUsed.add('propose_external_action')
+        const step = await pushStep(
+          'propose_external_action',
+          `Action préparée pour validation PDG : ${title.slice(0, 50)}`
+        )
+        try {
+          const matchedConnector = connectorId
+            ? activeConnectors.find((c) => c.id === connectorId)
+            : actionType === 'send_slack'
+              ? activeConnectors.find((c) => c.provider === 'slack_webhook')
+              : actionType === 'send_discord'
+                ? activeConnectors.find((c) => c.provider === 'discord_webhook')
+                : actionType === 'send_webhook'
+                  ? activeConnectors.find((c) =>
+                      ['zapier', 'make', 'n8n', 'custom_webhook'].includes(c.provider)
+                    )
+                  : undefined
+
+          const summary = message.replace(/\s+/g, ' ').trim().slice(0, 220)
+          const { data: inserted, error: insErr } = await admin
+            .from('pending_actions')
+            .insert({
+              user_id: userId,
+              agent_id: canonicalId ?? agentIdentifier ?? null,
+              agent_name: (agentRole ?? canonicalId ?? 'Salarié IA').split('—')[0].trim().slice(0, 80),
+              action_type: actionType,
+              connector_id: matchedConnector?.id ?? null,
+              title: title.slice(0, 160),
+              summary,
+              payload: {
+                message,
+                recipient: recipient ?? null,
+                deliverables: deliverables.map((d) => ({
+                  name: d.name,
+                  url: d.url,
+                  format: d.format,
+                })),
+                webSources: [...webSources],
+              },
+              status: 'pending',
+              source_task_id: taskId ?? null,
+            })
+            .select('id')
+            .single()
+
+          if (insErr || !inserted?.id) {
+            await finishStep(step, 'error', insErr?.message ?? 'Erreur mise en file')
+            return { error: insErr?.message ?? 'Impossible de créer la demande de validation' }
+          }
+
+          await finishStep(
+            step,
+            'completed',
+            matchedConnector
+              ? `En attente de validation PDG → ${matchedConnector.name}`
+              : 'Brouillon placé en file de validation PDG'
+          )
+          return {
+            queued: true,
+            actionId: inserted.id,
+            connectorName: matchedConnector?.name ?? null,
+            message: 'Action placée en file de validation PDG (onglet Automatisations).',
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Erreur validation PDG'
           await finishStep(step, 'error', msg)
           return { error: msg }
         }

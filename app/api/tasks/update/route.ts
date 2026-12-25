@@ -9,7 +9,7 @@ export async function PATCH(req: Request) {
     const { supabase } = auth
 
     const body = await req.json()
-    const { taskId, status, imageUrl, content, title, clearOutput } = body
+    const { taskId, status, imageUrl, content, title, clearOutput, agentId } = body
 
     if (!taskId || typeof taskId !== 'string') {
       return NextResponse.json({ error: 'taskId requis' }, { status: 400 })
@@ -30,6 +30,9 @@ export async function PATCH(req: Request) {
     if (imageUrl) updateData.image_url = imageUrl
     if (content !== undefined) updateData.description = content
     if (title !== undefined) updateData.title = title
+    if (agentId !== undefined) {
+      updateData.agent_id = agentId === null || agentId === '' ? null : String(agentId).trim()
+    }
     if (clearOutput) {
       updateData.output_content = null
       updateData.output_type = null

@@ -113,6 +113,7 @@ export default function MissionsPage() {
   const [missions, setMissions] = useState<Mission[]>([])
   const [loading, setLoading] = useState(true)
   const [filter, setFilter] = useState('')
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'routines' | 'projects' | 'direct'>('all')
   const [viewingReport, setViewingReport] = useState<Mission | null>(null)
   const [isCopied, setIsCopied] = useState(false)
   const [livrableApproved, setLivrableApproved] = useState(false)
@@ -128,13 +129,11 @@ export default function MissionsPage() {
       return
     }
     setLoading(true)
-    // Archives des Opérations : uniquement les missions (interactions 1-to-1), jamais les tâches projet
     const { data, error } = await supabase
       .from('missions')
       .select('id, title, status, agent_id, agent_name, cost, result_snippet, created_at, is_read, project_id')
       .eq('user_id', user.id)
       .eq('status', 'completed')
-      .is('project_id', null)
       .order('created_at', { ascending: false })
     setLoading(false)
     if (error) {
@@ -174,13 +173,19 @@ export default function MissionsPage() {
   const totalCost = missions.reduce((sum, m) => sum + m.cost, 0)
 
   const filteredMissions = useMemo(() => {
-    if (!filter.trim()) return missions
+    const bySource = missions.filter((m) => {
+      if (sourceFilter === 'routines') return m.title.startsWith('[Routine]')
+      if (sourceFilter === 'projects') return Boolean(m.projectId)
+      if (sourceFilter === 'direct') return !m.projectId && !m.title.startsWith('[Routine]')
+      return true
+    })
+    if (!filter.trim()) return bySource
     const q = filter.trim().toLowerCase()
-    return missions.filter(
+    return bySource.filter(
       (m) =>
         m.agentName.toLowerCase().includes(q) || m.title.toLowerCase().includes(q)
     )
-  }, [missions, filter])
+  }, [missions, filter, sourceFilter])
 
   const handleExportCSV = () => {
     alert(t.dashboard.missions.exportInProgress)
@@ -374,28 +379,53 @@ export default function MissionsPage() {
         </div>
 
         {/* TOOLBAR */}
-        <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-4 bg-slate-900/50 p-4 rounded-xl border border-slate-800">
-          <div className="relative flex-1 max-w-md">
-            <Search
-              size={18}
-              className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none"
-            />
-            <input
-              type="text"
-              placeholder="Rechercher une archive..."
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              className="w-full h-11 pl-10 pr-4 bg-slate-800/80 border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/50 focus:border-indigo-500/50 text-sm"
-            />
+        <div className="flex flex-col gap-3 bg-slate-900/50 p-4 rounded-xl border border-slate-800">
+          <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-4">
+            <div className="relative flex-1 max-w-md">
+              <Search
+                size={18}
+                className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none"
+              />
+              <input
+                type="text"
+                placeholder="Rechercher une archive..."
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                className="w-full h-11 pl-10 pr-4 bg-slate-800/80 border border-slate-700 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/50 focus:border-indigo-500/50 text-sm"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleExportCSV}
+              className="h-11 px-5 rounded-lg border border-slate-600 text-slate-300 hover:text-white hover:bg-slate-800 hover:border-slate-500 transition-colors text-sm font-medium flex items-center gap-2 shrink-0"
+            >
+              <Download size={16} />
+              {t.dashboard.missions.exportCSV}
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={handleExportCSV}
-            className="h-11 px-5 rounded-lg border border-slate-600 text-slate-300 hover:text-white hover:bg-slate-800 hover:border-slate-500 transition-colors text-sm font-medium flex items-center gap-2 shrink-0"
-          >
-            <Download size={16} />
-            {t.dashboard.missions.exportCSV}
-          </button>
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                { id: 'all', label: 'Toutes' },
+                { id: 'routines', label: 'Routines 24/7' },
+                { id: 'projects', label: 'Projets' },
+                { id: 'direct', label: 'Missions 1-to-1' },
+              ] as const
+            ).map((pill) => (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => setSourceFilter(pill.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  sourceFilter === pill.id
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-white/5 text-slate-400 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                {pill.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* TABLEAU AVANCÉ */}

@@ -2,7 +2,7 @@
 import React from 'react'
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
-import { LayoutDashboard, Users, UserPlus, FolderOpen, Folder, Settings, Diamond, LogOut, Wallet, Database, Zap, Crown, Rocket, Lock, Plug } from 'lucide-react'
+import { LayoutDashboard, Users, UserPlus, FolderOpen, Folder, Settings, Diamond, LogOut, Wallet, Database, Zap, Crown, Rocket, Lock, Plug, Workflow } from 'lucide-react'
 import { useAuth } from '@/contexts/auth-context'
 import { Logo } from '@/components/ui/logo'
 import { useLanguage } from '@/components/providers/LanguageProvider'
@@ -17,8 +17,9 @@ const MENU_KEYS = [
   { key: 'treasury' as const, href: '/dashboard/wallet', icon: Wallet },
   { key: 'resources' as const, href: '/dashboard/resources', icon: Database },
   { key: 'missions' as const, href: '/dashboard/missions', icon: FolderOpen },
-  { key: 'settings' as const, href: '/dashboard/settings', icon: Settings },
+  { key: 'automations' as const, href: '/dashboard/automations', icon: Workflow },
   { key: 'integrations' as const, href: '/dashboard/integrations', icon: Plug },
+  { key: 'settings' as const, href: '/dashboard/settings', icon: Settings },
 ]
 
 const PLAN_DISPLAY: Record<SubscriptionTier, { label: string; icon: typeof Zap; color: string; bg: string; border: string; progress: number }> = {

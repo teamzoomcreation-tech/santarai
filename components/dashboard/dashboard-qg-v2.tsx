@@ -17,7 +17,12 @@ import { NeuralInput } from "./NeuralInput"
 import { BoardroomModal } from "./BoardroomModal"
 import { ProductivityWidget } from "./ProductivityWidget"
 import type { SceneAgent, WorkroomSummary } from "@/components/LiveOfficeScene"
-import type { LiveAgentTelemetry, LiveWorkroomEvent } from "@/app/api/hq/live-state/route"
+import type {
+  LiveAgentTelemetry,
+  LiveDashboardMetrics,
+  LiveTaskQueueItem,
+  LiveWorkroomEvent,
+} from "@/app/api/hq/live-state/route"
 
 function Loading3DScene() {
   const { currentLang } = useLanguage()
@@ -35,7 +40,7 @@ const LiveOfficeScene = dynamic(() => import("@/components/LiveOfficeScene"), {
 })
 
 /**
- * Dashboard QG V2 - Layout Bento Grid Fluide connecté en temps réel à /api/hq/live-state
+ * Dashboard QG V2 - Layout Bento Grid connecté en temps réel à /api/hq/live-state
  */
 const DISPLAY_AGENTS_LIMIT = 4
 
@@ -50,6 +55,8 @@ export function DashboardQGV2() {
 
   const [liveTelemetry, setLiveTelemetry] = useState<Record<string, LiveAgentTelemetry>>({})
   const [workroomSummary, setWorkroomSummary] = useState<WorkroomSummary | undefined>(undefined)
+  const [liveMetrics, setLiveMetrics] = useState<LiveDashboardMetrics | null>(null)
+  const [tasksQueue, setTasksQueue] = useState<LiveTaskQueueItem[]>([])
   const [recentFeed, setRecentFeed] = useState<LiveWorkroomEvent[]>([])
 
   const fetchLiveState = useCallback(async () => {
@@ -66,6 +73,12 @@ export function DashboardQGV2() {
       }
       if (data.summary) {
         setWorkroomSummary(data.summary as WorkroomSummary)
+      }
+      if (data.metrics) {
+        setLiveMetrics(data.metrics as LiveDashboardMetrics)
+      }
+      if (Array.isArray(data.tasksQueue)) {
+        setTasksQueue(data.tasksQueue as LiveTaskQueueItem[])
       }
       if (Array.isArray(data.recentFeed)) {
         setRecentFeed(data.recentFeed as LiveWorkroomEvent[])
@@ -119,7 +132,6 @@ export function DashboardQGV2() {
   const missions = useDashboardStore((s) => s.missions)
   const tokens = useDashboardStore((s) => s.tokens)
   const prevAgentsLengthRef = useRef<number>(agents.length)
-  const prevMissionsRef = useRef<{ id: string; status: string }[]>([])
   const prevTokensRef = useRef<number>(tokens)
   const isInitialMount = useRef(true)
 
@@ -127,7 +139,6 @@ export function DashboardQGV2() {
     if (isInitialMount.current) {
       isInitialMount.current = false
       prevAgentsLengthRef.current = agents.length
-      prevMissionsRef.current = missions.map((m) => ({ id: m.id, status: m.status }))
       prevTokensRef.current = tokens
       return
     }
@@ -135,34 +146,17 @@ export function DashboardQGV2() {
       toast.success(t.dashboard.hq.notifications.hireSuccess, { position: "top-right" })
       prevAgentsLengthRef.current = agents.length
     }
-    const completedIds = new Set(missions.filter((m) => m.status === "Completed").map((m) => m.id))
-    const prevCompletedIds = new Set(prevMissionsRef.current.filter((p) => p.status === "Completed").map((p) => p.id))
-    const inProgressIds = new Set(missions.filter((m) => m.status === "In Progress").map((m) => m.id))
-    const prevInProgressIds = new Set(prevMissionsRef.current.filter((p) => p.status === "In Progress").map((p) => p.id))
-    for (const id of completedIds) {
-      if (!prevCompletedIds.has(id)) {
-        toast.success(t.dashboard.hq.notifications.deliverableAvailable, { position: "top-right" })
-        break
-      }
-    }
-    for (const id of inProgressIds) {
-      if (!prevInProgressIds.has(id)) {
-        toast.info(t.dashboard.hq.notifications.missionStart, { position: "top-right" })
-        break
-      }
-    }
     if (tokens !== prevTokensRef.current) {
       toast.success(t.dashboard.hq.notifications.treasuryUpdated, { position: "top-right" })
       prevTokensRef.current = tokens
     }
-    prevMissionsRef.current = missions.map((m) => ({ id: m.id, status: m.status }))
   }, [agents.length, missions, tokens, t])
 
   useEffect(() => {
     if (!user?.id) return
     refreshAgents()
     syncAgentsFromSupabase(user.id)
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- refreshAgents/syncAgentsFromSupabase are stable; only run when user changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id])
 
   const handleProjectCreated = () => {
@@ -177,14 +171,14 @@ export function DashboardQGV2() {
   const remainingCount = Math.max(0, sceneAgents.length - DISPLAY_AGENTS_LIMIT)
   return (
     <div className="min-h-screen w-full p-3 sm:p-4 lg:p-8 space-y-4 lg:space-y-6">
-      {/* Header avec Titre et Stats */}
+      {/* Header avec Titre et Stats réelles */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-foreground mb-1">📊 {t.dashboard.hq.title}</h1>
           <p className="text-sm text-muted-foreground">{t.dashboard.hq.subtitle}</p>
         </div>
         <div className="flex-shrink-0">
-          <StatsCards />
+          <StatsCards metrics={liveMetrics} />
         </div>
       </div>
 
@@ -213,15 +207,15 @@ export function DashboardQGV2() {
         />
       )}
 
-      {/* Widget Productivité & ROI */}
-      <ProductivityWidget />
+      {/* Widget Productivité & ROI (réel Supabase) */}
+      <ProductivityWidget metrics={liveMetrics} />
 
       {/* Zone sous la scène : Grille horizontale 60% | 40% */}
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-        {/* Colonne gauche (60%) : SANTARAI NEURAL FEED */}
+        {/* Colonne gauche (60%) : SANTARAI NEURAL FEED (persistant) */}
         <div className="lg:col-span-3 flex flex-col">
           <div className="rounded-xl overflow-hidden border border-green-500/20 bg-black flex flex-col max-h-64">
-            <ActivityLogPanel />
+            <ActivityLogPanel liveFeed={recentFeed} />
           </div>
         </div>
 
@@ -324,9 +318,9 @@ export function DashboardQGV2() {
         </div>
       </div>
 
-      {/* File d'attente - Full width sous la grille */}
+      {/* File d'attente réelle Supabase */}
       <div className="w-full">
-        <TaskQueue />
+        <TaskQueue tasks={tasksQueue} onRefresh={fetchLiveState} />
       </div>
     </div>
   )

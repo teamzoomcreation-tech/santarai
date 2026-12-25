@@ -38,18 +38,55 @@ export interface LiveAgentTelemetry {
 
 export interface LiveWorkroomEvent {
   id: string
-  type: 'step' | 'task_done' | 'deliverable' | 'boardroom'
+  type: 'step' | 'task_done' | 'deliverable' | 'boardroom' | 'approval' | 'routine'
   agentName: string
   title: string
   detail: string
   projectId?: string | null
+  href?: string | null
   timestamp: string
+}
+
+export interface LiveTaskQueueItem {
+  id: string
+  title: string
+  status: 'pending' | 'in_progress' | 'working' | 'done' | string
+  agentName: string
+  agentRole: string
+  projectId: string | null
+  missionId: string | null
+  currentStepLabel: string | null
+  deliverablesCount: number
+  updatedAt: string | null
+}
+
+export interface LiveDashboardMetrics {
+  workingCount: number
+  completedMissions: number
+  totalMissions: number
+  completedTasks: number
+  totalTasks: number
+  successRate: number
+  hoursSaved: number
+  estimatedValueEur: number
+  synergyIndex: number
+  totalDeliverables: number
+  pendingApprovalsCount: number
+  activeRoutinesCount: number
+  activeProjectsCount: number
+}
+
+export interface LivePendingApprovalSummary {
+  id: string
+  agentName: string
+  actionType: string
+  title: string
+  createdAt: string
 }
 
 /**
  * GET /api/hq/live-state
- * Retourne la télémétrie temps réel de la Salle de Travail 3D :
- * agents actifs, tâches en cours, étapes d'outils live, livrables produits, XP/niveaux réels et réunions Comex.
+ * Source de vérité temps réel unique du Dashboard QG, de la Salle de Travail 3D et du Header.
  */
 export async function GET() {
   const auth = await requireAuthenticatedUser()
@@ -71,15 +108,16 @@ export async function GET() {
       { data: missionRows },
       { data: projectRows },
       { data: boardroomRows },
+      { data: pendingActionsRows },
+      { count: pendingApprovalsExactCount },
+      { count: activeRoutinesExactCount },
+      { data: routineRows },
     ] = await Promise.all([
       admin
         .from('agents')
         .select('id, name, role, status, xp, level, tasks_completed, efficiency')
         .eq('user_id', user.id),
-      admin
-        .from('user_agents')
-        .select('agent_id')
-        .eq('user_id', user.id),
+      admin.from('user_agents').select('agent_id').eq('user_id', user.id),
       admin
         .from('tasks')
         .select(
@@ -87,29 +125,56 @@ export async function GET() {
         )
         .eq('user_id', user.id)
         .order('updated_at', { ascending: false })
-        .limit(50),
+        .limit(80),
       admin
         .from('missions')
-        .select('id, title, agent_id, agent_name, project_id, status')
+        .select('id, title, agent_id, agent_name, project_id, status, cost, created_at')
         .eq('user_id', user.id)
         .order('created_at', { ascending: false })
-        .limit(50),
+        .limit(100),
       admin
         .from('projects')
         .select('id, name, progress, status')
         .eq('user_id', user.id)
         .order('created_at', { ascending: false })
-        .limit(20),
+        .limit(30),
       admin
         .from('boardroom_sessions')
         .select('id, objective, participant_ids, status, project_id, created_at')
         .eq('user_id', user.id)
         .order('created_at', { ascending: false })
         .limit(5),
+      admin
+        .from('pending_actions')
+        .select('id, agent_name, action_type, title, created_at')
+        .eq('user_id', user.id)
+        .eq('status', 'pending')
+        .order('created_at', { ascending: false })
+        .limit(6),
+      admin
+        .from('pending_actions')
+        .select('*', { count: 'exact', head: true })
+        .eq('user_id', user.id)
+        .eq('status', 'pending'),
+      admin
+        .from('agent_routines')
+        .select('*', { count: 'exact', head: true })
+        .eq('user_id', user.id)
+        .eq('is_active', true),
+      admin
+        .from('agent_routines')
+        .select('id, title, agent_name, last_run_at, last_status, last_output_summary')
+        .eq('user_id', user.id)
+        .not('last_run_at', 'is', null)
+        .order('last_run_at', { ascending: false })
+        .limit(5),
     ])
 
     const allCatalog = [...MARKET_CATALOG, ...(MARKET_AGENTS || [])]
-    const missionMap = new Map<string, { agent_name?: string | null; project_id?: string | null; agent_id?: string | null }>()
+    const missionMap = new Map<
+      string,
+      { agent_name?: string | null; project_id?: string | null; agent_id?: string | null }
+    >()
     for (const m of missionRows ?? []) {
       missionMap.set(String(m.id), {
         agent_name: m.agent_name,
@@ -119,7 +184,10 @@ export async function GET() {
     }
 
     const agentRowById = new Map<string, (typeof agentRows extends Array<infer T> | null ? T : never)>()
-    const agentRowByCanonical = new Map<string, (typeof agentRows extends Array<infer T> | null ? T : never)>()
+    const agentRowByCanonical = new Map<
+      string,
+      (typeof agentRows extends Array<infer T> | null ? T : never)
+    >()
     for (const row of agentRows ?? []) {
       agentRowById.set(String(row.id), row)
       const cId = resolveCanonicalAgentId(row.name) ?? String(row.name ?? row.id).toLowerCase()
@@ -129,35 +197,48 @@ export async function GET() {
     const resolveTaskCanonical = (task: {
       agent_id?: string | null
       mission_id?: string | null
-    }): { canonicalId: string; displayName: string; projectId: string | null } => {
+    }): { canonicalId: string; displayName: string; role: string; projectId: string | null } => {
       const m = task.mission_id ? missionMap.get(String(task.mission_id)) : null
-      const projectId = (m?.project_id ? String(m.project_id) : null) ?? null
+      const projectId = m?.project_id ? String(m.project_id) : null
       if (m?.agent_name) {
         const cId = resolveCanonicalAgentId(m.agent_name) ?? m.agent_name.toLowerCase()
-        return { canonicalId: cId, displayName: String(m.agent_name), projectId }
+        const cat = allCatalog.find((c) => c.id.toLowerCase() === cId || c.name.toLowerCase() === cId)
+        return {
+          canonicalId: cId,
+          displayName: String(m.agent_name),
+          role: cat?.role ?? 'Salarié IA',
+          projectId,
+        }
       }
       if (task.agent_id) {
         const byUuid = agentRowById.get(String(task.agent_id))
         if (byUuid?.name) {
           const cId = resolveCanonicalAgentId(byUuid.name) ?? byUuid.name.toLowerCase()
-          return { canonicalId: cId, displayName: String(byUuid.name), projectId }
+          return {
+            canonicalId: cId,
+            displayName: String(byUuid.name),
+            role: String(byUuid.role ?? 'Salarié IA'),
+            projectId,
+          }
         }
         const cId = resolveCanonicalAgentId(task.agent_id) ?? String(task.agent_id).toLowerCase()
         const cat = allCatalog.find((c) => c.id.toLowerCase() === cId || c.name.toLowerCase() === cId)
-        return { canonicalId: cId, displayName: cat?.name ?? String(task.agent_id), projectId }
+        return {
+          canonicalId: cId,
+          displayName: cat?.name ?? String(task.agent_id),
+          role: cat?.role ?? 'Salarié IA',
+          projectId,
+        }
       }
-      return { canonicalId: 'zen', displayName: 'ZEN', projectId }
+      return { canonicalId: 'zen', displayName: 'ZEN', role: 'Assistant Général', projectId }
     }
 
-    // Construire la map de télémétrie par canonicalId
     const telemetryByCanonical: Record<string, LiveAgentTelemetry> = {}
 
     const ensureTelemetry = (rawId: string): LiveAgentTelemetry => {
       const cId = resolveCanonicalAgentId(rawId) ?? rawId.toLowerCase()
       if (telemetryByCanonical[cId]) return telemetryByCanonical[cId]
-      const cat = allCatalog.find(
-        (c) => c.id.toLowerCase() === cId || c.name.toLowerCase() === cId
-      )
+      const cat = allCatalog.find((c) => c.id.toLowerCase() === cId || c.name.toLowerCase() === cId)
       const dbRow = agentRowByCanonical.get(cId) ?? agentRowById.get(rawId)
       const xp = Number(dbRow?.xp ?? 0)
       const level = Number(dbRow?.level ?? Math.max(1, Math.floor(xp / 100) + 1))
@@ -186,10 +267,17 @@ export async function GET() {
 
     let totalDoneTasks = 0
     let totalDeliverables = 0
+    const activeDepartmentIds = new Set<string>()
     const recentFeed: LiveWorkroomEvent[] = []
+    const tasksQueue: LiveTaskQueueItem[] = []
 
     for (const task of taskRows ?? []) {
-      const { canonicalId, displayName, projectId: missionProjectId } = resolveTaskCanonical(task)
+      const {
+        canonicalId,
+        displayName,
+        role: agentRole,
+        projectId: missionProjectId,
+      } = resolveTaskCanonical(task)
       const entry = ensureTelemetry(canonicalId)
       const effectiveProjectId =
         (typeof task.project_id === 'string' && task.project_id) || missionProjectId
@@ -210,10 +298,29 @@ export async function GET() {
 
       totalDeliverables += deliverables.length
 
+      const runningStep =
+        [...steps].reverse().find((s) => s.status === 'running') ?? steps[steps.length - 1]
+
+      // Construire la file de tâches réelle (priorité in_progress / pending, sinon plus récentes)
+      if (task.status !== 'done' && tasksQueue.length < 8) {
+        tasksQueue.push({
+          id: String(task.id),
+          title: String(task.title ?? 'Tâche'),
+          status: String(task.status ?? 'pending'),
+          agentName: displayName,
+          agentRole,
+          projectId: effectiveProjectId,
+          missionId: typeof task.mission_id === 'string' ? task.mission_id : null,
+          currentStepLabel: runningStep?.label ?? null,
+          deliverablesCount: deliverables.length,
+          updatedAt: task.updated_at ? String(task.updated_at) : null,
+        })
+      }
+
       if (task.status === 'in_progress' || task.status === 'working') {
         entry.status = 'Working'
+        activeDepartmentIds.add(canonicalId)
         if (!entry.activeTask) {
-          const runningStep = [...steps].reverse().find((s) => s.status === 'running') ?? steps[steps.length - 1]
           const completedSteps = steps.filter((s) => s.status === 'completed').length
           const totalSteps = Math.max(steps.length, 3)
           const progress = Math.min(95, Math.max(12, Math.round((completedSteps / totalSteps) * 100)))
@@ -238,13 +345,13 @@ export async function GET() {
             title: String(task.title ?? 'Tâche en cours'),
             detail: runningStep?.label ?? 'Travail autonome actif',
             projectId: effectiveProjectId,
+            href: effectiveProjectId ? `/dashboard/projects/${effectiveProjectId}` : null,
             timestamp: String(task.updated_at ?? task.created_at ?? new Date().toISOString()),
           })
         }
       } else if (task.status === 'done') {
         totalDoneTasks += 1
         if (entry.tasksCompleted < 1) {
-          // Garantir une cohérence même si les tâches ont été terminées avant l'ajout de XP
           entry.tasksCompleted += 1
         }
         if (!entry.lastCompletedTask) {
@@ -257,7 +364,7 @@ export async function GET() {
             updatedAt: task.updated_at ? String(task.updated_at) : null,
           }
         }
-        if (recentFeed.length < 12) {
+        if (recentFeed.length < 14) {
           recentFeed.push({
             id: `done-${task.id}`,
             type: deliverables.length > 0 ? 'deliverable' : 'task_done',
@@ -265,33 +372,103 @@ export async function GET() {
             title: String(task.title ?? 'Livrable terminé'),
             detail:
               deliverables.length > 0
-                ? `${deliverables.length} livrable(s) généré(s) (${deliverables.map((d) => d.format?.toUpperCase()).filter(Boolean).join(', ')})`
+                ? `${deliverables.length} livrable(s) généré(s) (${deliverables
+                    .map((d) => d.format?.toUpperCase())
+                    .filter(Boolean)
+                    .join(', ')})`
                 : 'Livrable validé et enregistré',
             projectId: effectiveProjectId,
+            href: effectiveProjectId ? `/dashboard/projects/${effectiveProjectId}` : '/dashboard/missions',
             timestamp: String(task.updated_at ?? task.created_at ?? new Date().toISOString()),
           })
         }
       }
     }
 
-    for (const br of boardroomRows ?? []) {
-      if (recentFeed.length < 14) {
+    for (const pa of pendingActionsRows ?? []) {
+      recentFeed.push({
+        id: `pa-${pa.id}`,
+        type: 'approval',
+        agentName: String(pa.agent_name ?? 'SALARIÉ'),
+        title: String(pa.title ?? 'Validation requise'),
+        detail: 'Action externe en attente de validation PDG',
+        href: '/dashboard/automations',
+        timestamp: String(pa.created_at ?? new Date().toISOString()),
+      })
+    }
+
+    for (const rt of routineRows ?? []) {
+      if (rt.last_run_at) {
         recentFeed.push({
-          id: `br-${br.id}`,
-          type: 'boardroom',
-          agentName: 'COMEX',
-          title: String(br.objective ?? 'Réunion stratégique').slice(0, 70),
-          detail: br.project_id ? 'Déployé en projet actif' : br.status === 'completed' ? 'PV & Plan prêts' : 'Réunion en cours',
-          projectId: br.project_id ? String(br.project_id) : null,
-          timestamp: String(br.created_at ?? new Date().toISOString()),
+          id: `rt-${rt.id}`,
+          type: 'routine',
+          agentName: String(rt.agent_name ?? 'ROUTINE'),
+          title: `[Routine] ${String(rt.title ?? '')}`,
+          detail: String(rt.last_output_summary ?? (rt.last_status === 'completed' ? 'Exécutée avec succès' : 'Échec')),
+          href: '/dashboard/automations',
+          timestamp: String(rt.last_run_at),
         })
       }
     }
 
+    for (const br of boardroomRows ?? []) {
+      recentFeed.push({
+        id: `br-${br.id}`,
+        type: 'boardroom',
+        agentName: 'COMEX',
+        title: String(br.objective ?? 'Réunion stratégique').slice(0, 70),
+        detail: br.project_id
+          ? 'Déployé en projet actif'
+          : br.status === 'completed'
+            ? 'PV & Plan prêts'
+            : 'Réunion en cours',
+        projectId: br.project_id ? String(br.project_id) : null,
+        href: br.project_id ? `/dashboard/projects/${br.project_id}` : null,
+        timestamp: String(br.created_at ?? new Date().toISOString()),
+      })
+    }
+
     recentFeed.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
 
-    const workingCount = Object.values(telemetryByCanonical).filter((a) => a.status === 'Working').length
+    const workingCount = Object.values(telemetryByCanonical).filter(
+      (a) => a.status === 'Working'
+    ).length
+    const totalMissions = (missionRows ?? []).length
+    const completedMissions = (missionRows ?? []).filter((m) => m.status === 'completed').length
+    const totalTasks = (taskRows ?? []).length
+    const tokensConsumed = (missionRows ?? []).reduce((sum, m) => sum + Number(m.cost ?? 0), 0)
+    const hoursSaved = Math.round((totalDoneTasks * 2.5 + completedMissions * 1.5) * 10) / 10
+    const estimatedValueEur = Math.round(tokensConsumed * 0.0002 + hoursSaved * 45)
+    const successRate = totalMissions > 0 ? Math.round((completedMissions / totalMissions) * 100) : 0
     const activeProjectsCount = (projectRows ?? []).filter((p) => (p.progress ?? 0) < 100).length
+    const synergyIndex = Math.min(
+      100,
+      50 + activeDepartmentIds.size * 15 + (activeRoutinesExactCount ?? 0) * 5
+    )
+
+    const metrics: LiveDashboardMetrics = {
+      workingCount,
+      completedMissions,
+      totalMissions,
+      completedTasks: totalDoneTasks,
+      totalTasks,
+      successRate,
+      hoursSaved,
+      estimatedValueEur,
+      synergyIndex,
+      totalDeliverables,
+      pendingApprovalsCount: pendingApprovalsExactCount ?? 0,
+      activeRoutinesCount: activeRoutinesExactCount ?? 0,
+      activeProjectsCount,
+    }
+
+    const pendingApprovals: LivePendingApprovalSummary[] = (pendingActionsRows ?? []).map((p) => ({
+      id: String(p.id),
+      agentName: String(p.agent_name ?? 'Salarié IA'),
+      actionType: String(p.action_type ?? 'send_webhook'),
+      title: String(p.title ?? 'Action proposée'),
+      createdAt: String(p.created_at ?? new Date().toISOString()),
+    }))
 
     return NextResponse.json(
       {
@@ -303,7 +480,10 @@ export async function GET() {
           activeProjectsCount,
           totalProjectsCount: (projectRows ?? []).length,
         },
-        recentFeed: recentFeed.slice(0, 10),
+        metrics,
+        tasksQueue,
+        pendingApprovals,
+        recentFeed: recentFeed.slice(0, 15),
         recentBoardrooms: boardroomRows ?? [],
       },
       { headers: { 'Cache-Control': 'no-store' } }

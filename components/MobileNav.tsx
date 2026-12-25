@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
 import {
   LayoutDashboard, Folder, Users, Target, UserPlus,
-  Database, Wallet, Settings, MoreHorizontal, X, LogOut, CreditCard,
+  Database, Wallet, Settings, MoreHorizontal, X, LogOut, CreditCard, Workflow, Plug,
 } from 'lucide-react'
 import { Logo } from '@/components/ui/logo'
 import { useLanguage } from '@/components/providers/LanguageProvider'
@@ -22,6 +22,8 @@ const PRIMARY_NAV = [
 
 // Items dans le drawer "Plus"
 const MORE_NAV = [
+  { key: 'automations' as const,   href: '/dashboard/automations',   icon: Workflow },
+  { key: 'integrations' as const,  href: '/dashboard/integrations',  icon: Plug },
   { key: 'wallet' as const,        href: '/dashboard/wallet',        icon: Wallet },
   { key: 'subscription' as const,  href: '/dashboard/subscription',  icon: CreditCard },
   { key: 'resources' as const,     href: '/dashboard/resources',     icon: Database },

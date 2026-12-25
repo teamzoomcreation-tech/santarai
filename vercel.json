@@ -1,0 +1,15 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app/api/routines/cron/route.ts": {
+      "maxDuration": 120,
+      "experimentalTriggers": [{ "type": "schedule/v1beta" }]
+    }
+  },
+  "schedules": {
+    "santarai-routines-hourly": {
+      "schedule": "0 * * * *",
+      "function": "api/routines/cron"
+    }
+  }
+}

@@ -1,46 +1,41 @@
 "use client"
 
-import { useMemo } from "react"
-import { TrendingUp, Clock, Target, Zap, ArrowUpRight } from "lucide-react"
-import { useDashboardStore } from "@/lib/store"
-import { useAgentStore } from "@/stores/useAgentStore"
+import Link from "next/link"
+import { TrendingUp, Clock, Target, Zap, ArrowUpRight, ShieldCheck, CalendarClock } from "lucide-react"
+import { useAgents } from "@/contexts/agents-context"
+import type { LiveDashboardMetrics } from "@/app/api/hq/live-state/route"
 
-export function ProductivityWidget() {
-  const missions = useDashboardStore((s) => s.missions)
-  const agents = useDashboardStore((s) => s.agents)
-  const tokens = useDashboardStore((s) => s.tokens)
-  const tasks = useAgentStore((s) => s.tasks ?? [])
+interface ProductivityWidgetProps {
+  metrics?: LiveDashboardMetrics | null
+}
 
-  const stats = useMemo(() => {
-    const completed = missions.filter((m) => m.status === "Completed").length
-    const failed = missions.filter((m) => m.status === "Failed").length
-    const total = missions.length
-    const successRate = total > 0 ? Math.round((completed / total) * 100) : 0
-    const tasksCompleted = tasks.filter((t) => t.status === "done").length
-    const hoursSaved = tasksCompleted * 2.5 + completed * 1.5
-    const activeAgents = agents.filter((a) => a.status === "Working").length
-    const tokensConsumed = missions.reduce((acc, m) => acc + (m.cost ?? 0), 0)
+export function ProductivityWidget({ metrics }: ProductivityWidgetProps) {
+  const { agents } = useAgents()
+  const recruitedCount = agents?.length ?? 0
 
-    // Estimation ROI : 1 TK consommé = environ 0.0002€ de valeur produite (hypothèse conservative)
-    const estimatedValueEur = Math.round(tokensConsumed * 0.0002 + hoursSaved * 45) // 45€/h de coût évité
-
-    return { completed, failed, total, successRate, hoursSaved, activeAgents, tokensConsumed, estimatedValueEur }
-  }, [missions, agents, tasks])
+  const completed = metrics?.completedMissions ?? 0
+  const total = metrics?.totalMissions ?? 0
+  const successRate = metrics?.successRate ?? 0
+  const hoursSaved = metrics?.hoursSaved ?? 0
+  const activeAgents = metrics?.workingCount ?? 0
+  const estimatedValueEur = metrics?.estimatedValueEur ?? 0
+  const pendingApprovals = metrics?.pendingApprovalsCount ?? 0
+  const activeRoutines = metrics?.activeRoutinesCount ?? 0
 
   const kpis = [
     {
       label: "Missions réussies",
-      value: stats.completed,
-      total: stats.total || 1,
+      value: completed,
+      total: Math.max(total, 1),
       icon: Target,
       color: "text-emerald-400",
       bg: "bg-emerald-500/10",
       bar: "bg-emerald-500",
-      suffix: `/ ${stats.total}`,
+      suffix: `/ ${total}`,
     },
     {
       label: "Taux de succès",
-      value: stats.successRate,
+      value: successRate,
       total: 100,
       icon: TrendingUp,
       color: "text-indigo-400",
@@ -50,8 +45,8 @@ export function ProductivityWidget() {
     },
     {
       label: "Heures économisées",
-      value: Math.round(stats.hoursSaved * 10) / 10,
-      total: Math.max(stats.hoursSaved, 10),
+      value: hoursSaved,
+      total: Math.max(hoursSaved, 10),
       icon: Clock,
       color: "text-cyan-400",
       bg: "bg-cyan-500/10",
@@ -59,31 +54,53 @@ export function ProductivityWidget() {
       suffix: "h",
     },
     {
-      label: "Agents actifs",
-      value: stats.activeAgents,
-      total: Math.max(agents.length, 1),
+      label: "Salariés en production",
+      value: activeAgents,
+      total: Math.max(recruitedCount, 1),
       icon: Zap,
       color: "text-amber-400",
       bg: "bg-amber-500/10",
       bar: "bg-amber-500",
-      suffix: `/ ${agents.length}`,
+      suffix: `/ ${recruitedCount}`,
     },
   ]
 
   return (
-    <div className="rounded-xl border border-white/5 bg-gray-900/30 p-4 sm:p-5">
+    <div className="rounded-xl border border-white/5 bg-gray-900/30 p-4 sm:p-5 space-y-4">
       {/* Header */}
-      <div className="flex items-center justify-between mb-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-white">Productivité & ROI</h3>
-          <p className="text-xs text-slate-500 mt-0.5">Semaine en cours</p>
+          <h3 className="text-sm font-semibold text-white">Productivité & ROI (Données Réelles)</h3>
+          <p className="text-xs text-slate-500 mt-0.5">
+            {metrics?.totalDeliverables ?? 0} fichier(s) livré(s) · {metrics?.completedTasks ?? 0} tâche(s) terminée(s)
+          </p>
         </div>
-        {stats.estimatedValueEur > 0 && (
-          <div className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20">
-            <ArrowUpRight size={12} className="text-emerald-400" />
-            <span className="text-xs font-bold text-emerald-400">+{stats.estimatedValueEur}€ estimés</span>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {pendingApprovals > 0 && (
+            <Link
+              href="/dashboard/automations"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-semibold hover:bg-amber-500/25 transition-colors"
+            >
+              <ShieldCheck size={12} />
+              {pendingApprovals} validation{pendingApprovals > 1 ? "s" : ""} PDG
+            </Link>
+          )}
+          <Link
+            href="/dashboard/automations"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-500/10 border border-indigo-500/25 text-indigo-300 text-xs font-semibold hover:bg-indigo-500/20 transition-colors"
+          >
+            <CalendarClock size={12} />
+            {activeRoutines} routine{activeRoutines > 1 ? "s" : ""} 24/7
+          </Link>
+          {estimatedValueEur > 0 && (
+            <div className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20">
+              <ArrowUpRight size={12} className="text-emerald-400" />
+              <span className="text-xs font-bold text-emerald-400">
+                +{estimatedValueEur}€ estimés
+              </span>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* KPIs */}
