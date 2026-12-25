@@ -4,7 +4,7 @@ import { useState, useEffect, useRef, useCallback } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import confetti from "canvas-confetti"
 import { Input } from "@/components/ui/input"
-import { Calendar, Trash2, Pencil, FileText, Loader2, Copy, Check, RefreshCw, Download, Printer, ChevronDown, Link2, Zap, FileSpreadsheet, FileCode, Maximize2, Minimize2 } from "lucide-react"
+import { Calendar, Trash2, Pencil, FileText, Loader2, Copy, Check, RefreshCw, Download, Printer, ChevronDown, Link2, Zap, FileSpreadsheet, FileCode, Maximize2, Minimize2, Globe, Brain, Image as ImageIcon, CheckCircle2, AlertCircle, ExternalLink, Sparkles } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useDashboardStore } from "@/lib/store"
@@ -25,6 +25,7 @@ import { AgentAvatar2D } from "@/components/AgentAvatar2D"
 import { useLanguage } from "@/components/providers/LanguageProvider"
 import { translations } from "@/lib/i18n"
 import { canExportCsv } from "@/lib/agentDirectives"
+import type { ExecutionStep, TaskDeliverable } from "@/lib/ai/agent-engine"
 
 export interface TaskCardTask {
   id: string
@@ -33,6 +34,8 @@ export interface TaskCardTask {
   image_url?: string
   output_content?: string | null
   output_type?: "text" | "code" | null
+  deliverables?: TaskDeliverable[]
+  execution_steps?: ExecutionStep[]
   dueDate: string
   tag: string
   tagColor: string
@@ -528,9 +531,9 @@ export function TaskCard({
           </div>
         )}
 
-        {/* État EN COURS : Loading / Production / Erreur + Retry */}
+        {/* État EN COURS : Loading / Étape live / Erreur + Retry */}
         {isInProgress && (
-          <div className="mb-3" onClick={(e) => e.stopPropagation()}>
+          <div className="mb-3 space-y-1.5" onClick={(e) => e.stopPropagation()}>
             {executeError ? (
               <Button
                 variant="outline"
@@ -543,17 +546,57 @@ export function TaskCard({
                 {isExecuteRunning ? "Regénération..." : "Réessayer la génération"}
               </Button>
             ) : (
-              <div className="flex items-center gap-2 text-sm text-amber-400">
-                <Loader2 className="h-4 w-4 animate-spin shrink-0" />
-                <span>Production en cours...</span>
-              </div>
+              <>
+                <div className="flex items-center gap-2 text-sm text-cyan-300">
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                  <span className="truncate">
+                    {task.execution_steps && task.execution_steps.length > 0
+                      ? task.execution_steps[task.execution_steps.length - 1]?.label || "Production autonome en cours..."
+                      : "Production autonome en cours..."}
+                  </span>
+                </div>
+                {task.execution_steps && task.execution_steps.length > 0 && (
+                  <div className="text-[10px] font-mono text-slate-400 pl-6">
+                    {task.execution_steps.filter((s) => s.status === "completed").length} étape(s) validée(s)
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
 
-        {/* État TERMINÉ : Loader si génération, sinon Voir résultat ou Retry */}
+        {/* État TERMINÉ : Badges livrables/outils + Voir résultat ou Retry */}
         {isDone && (
-          <div className="mb-3" onClick={(e) => e.stopPropagation()}>
+          <div className="mb-3 space-y-2" onClick={(e) => e.stopPropagation()}>
+            {((task.deliverables && task.deliverables.length > 0) ||
+              (task.execution_steps && task.execution_steps.length > 0)) && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {task.deliverables && task.deliverables.length > 0 && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-300">
+                    <FileSpreadsheet className="h-3 w-3" />
+                    {task.deliverables.length} fichier{task.deliverables.length > 1 ? "s" : ""}
+                  </span>
+                )}
+                {task.execution_steps?.some((s) => s.tool === "search_web" || s.tool === "fetch_webpage") && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-[10px] font-semibold text-sky-300">
+                    <Globe className="h-3 w-3" />
+                    Web Live
+                  </span>
+                )}
+                {task.image_url && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-pink-500/15 border border-pink-500/30 text-[10px] font-semibold text-pink-300">
+                    <ImageIcon className="h-3 w-3" />
+                    Visuel HD
+                  </span>
+                )}
+                {task.execution_steps && task.execution_steps.length > 0 && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300">
+                    <Sparkles className="h-3 w-3" />
+                    {task.execution_steps.length} étapes IA
+                  </span>
+                )}
+              </div>
+            )}
             {isGenerating ? (
               <div className="flex items-center gap-2 text-sm text-amber-400">
                 <Loader2 className="h-4 w-4 animate-spin shrink-0" />
@@ -674,6 +717,46 @@ export function TaskCard({
                 </div>
               </section>
             )}
+            {/* FICHIERS LIVRABLES TÉLÉCHARGEABLES (Excel, CSV, HTML, PNG, Code...) */}
+            {task.deliverables && task.deliverables.length > 0 && (
+              <section>
+                <h4 className="text-[10px] font-bold tracking-widest uppercase text-gray-500 dark:text-slate-500 mb-2">
+                  Fichiers livrables produits ({task.deliverables.length})
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {task.deliverables.map((d, idx) => (
+                    <a
+                      key={`${d.url}-${idx}`}
+                      href={d.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      download={d.name}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 px-3.5 py-2.5 transition-colors group"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {d.format === "xlsx" || d.format === "csv" ? (
+                          <FileSpreadsheet className="h-5 w-5 text-emerald-500 shrink-0" />
+                        ) : d.format === "png" ? (
+                          <ImageIcon className="h-5 w-5 text-pink-400 shrink-0" />
+                        ) : d.format === "html" || d.format === "code" || d.format === "sql" || d.format === "json" ? (
+                          <FileCode className="h-5 w-5 text-cyan-400 shrink-0" />
+                        ) : (
+                          <FileText className="h-5 w-5 text-indigo-400 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-gray-900 dark:text-white truncate">{d.name}</div>
+                          <div className="text-[10px] font-mono text-gray-500 dark:text-slate-400 uppercase">
+                            .{d.format}
+                            {d.size ? ` · ${Math.max(1, Math.round(d.size / 1024))} Ko` : ""}
+                          </div>
+                        </div>
+                      </div>
+                      <ExternalLink className="h-4 w-4 text-emerald-500 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                    </a>
+                  ))}
+                </div>
+              </section>
+            )}
             {/* SYNTHÈSE EXÉCUTIVE — pas de max-height ni line-clamp : rapport complet lisible */}
             <section className="relative">
               <div className="flex items-center justify-between mb-1.5">
@@ -701,13 +784,53 @@ export function TaskCard({
                 </div>
               </div>
             </section>
+            {/* JOURNAL D'EXÉCUTION AUTONOME (BOUCLE IA) */}
+            {task.execution_steps && task.execution_steps.length > 0 && (
+              <section>
+                <h4 className="text-[10px] font-bold tracking-widest uppercase text-gray-500 dark:text-slate-500 mb-2">
+                  Journal d&apos;exécution autonome ({task.execution_steps.length} étapes)
+                </h4>
+                <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-white/60 dark:bg-gray-950/70 divide-y divide-gray-200 dark:divide-gray-800">
+                  {task.execution_steps.map((step, idx) => (
+                    <div key={step.id || idx} className="flex items-start gap-2.5 px-3 py-2 text-xs">
+                      {step.status === "error" ? (
+                        <AlertCircle className="h-3.5 w-3.5 text-amber-500 shrink-0 mt-0.5" />
+                      ) : step.status === "running" ? (
+                        <Loader2 className="h-3.5 w-3.5 text-cyan-400 animate-spin shrink-0 mt-0.5" />
+                      ) : (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium text-gray-900 dark:text-slate-200 flex items-center gap-1.5">
+                          {step.tool === "search_web" || step.tool === "fetch_webpage" ? (
+                            <Globe className="h-3 w-3 text-sky-400 shrink-0" />
+                          ) : step.tool === "company_brain" || step.tool === "search_company_memory" ? (
+                            <Brain className="h-3 w-3 text-purple-400 shrink-0" />
+                          ) : step.tool === "generate_image" ? (
+                            <ImageIcon className="h-3 w-3 text-pink-400 shrink-0" />
+                          ) : step.tool === "create_deliverable_file" ? (
+                            <FileSpreadsheet className="h-3 w-3 text-emerald-400 shrink-0" />
+                          ) : (
+                            <Sparkles className="h-3 w-3 text-cyan-400 shrink-0" />
+                          )}
+                          <span className="truncate">{step.label}</span>
+                        </div>
+                        {step.summary && (
+                          <div className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5">{step.summary}</div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
             {/* ANALYSE DE PERFORMANCE */}
             <section>
               <h4 className="text-[10px] font-bold tracking-widest uppercase text-gray-500 dark:text-slate-500 mb-1.5">{t.dashboard.missions.performanceAnalysis}</h4>
               <p className="text-sm text-gray-700 dark:text-slate-300">
                 Coût en Tokens : <span className="font-mono font-semibold">{reportCost != null ? `${reportCost} TK` : "— TK"}</span>
                 <span className="ml-2 text-xs text-gray-500 dark:text-slate-500">
-                  · Temps de production : livrable généré à la demande
+                  · Temps de production : livrable généré par boucle autonome IA (+25 XP)
                 </span>
               </p>
             </section>

@@ -9,7 +9,7 @@ import { useAgents } from "@/contexts/agents-context"
 import { getProjects, getTasks, addTask } from "@/lib/supabase/database"
 import { supabase } from "@/lib/supabase/client"
 import { motion, useMotionValue, useSpring } from "framer-motion"
-import { ArrowLeft, Plus, Calendar, Users, Loader2, Bot, Trash2, UserPlus, Share2 } from "lucide-react"
+import { ArrowLeft, Plus, Calendar, Users, Loader2, Bot, Trash2, UserPlus, Share2, Rocket } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -23,6 +23,7 @@ import { AgentAvatar2D } from "@/components/AgentAvatar2D"
 import { TaskCard } from "@/components/dashboard/TaskCard"
 import { useLanguage } from "@/components/providers/LanguageProvider"
 import { translations } from "@/lib/i18n"
+import type { ExecutionStep, TaskDeliverable } from "@/lib/ai/agent-engine"
 
 interface Task {
   id: string
@@ -31,6 +32,8 @@ interface Task {
   image_url?: string
   output_content?: string | null
   output_type?: "text" | "code" | null
+  deliverables?: TaskDeliverable[]
+  execution_steps?: ExecutionStep[]
   dueDate: string
   tag: string
   tagColor: string
@@ -280,6 +283,7 @@ function ProjectDetailContent() {
     typeof window !== "undefined" ? localStorage.getItem("santarai_webhook_url") ?? "" : ""
   )
   const [isSendingWebhook, setIsSendingWebhook] = useState(false)
+  const [isAutoExecuting, setIsAutoExecuting] = useState(false)
 
   useEffect(() => {
     if (!user?.id) return
@@ -321,24 +325,25 @@ function ProjectDetailContent() {
     }
   }
 
-  const loadTasks = async () => {
+  const loadTasks = async (silent = false) => {
     if (!projectId) return
 
     try {
-      setLoading(true)
+      if (!silent) setLoading(true)
       const data = await getTasks(projectId)
       setTasks(data)
-      // Reload project to get updated progression
       if (user?.id) {
         await loadProject()
       }
     } catch (error: any) {
-      toast.error("Erreur lors du chargement des tâches", {
-        description: error.message,
-      })
-      setTasks({ todo: [], inprogress: [], done: [] })
+      if (!silent) {
+        toast.error("Erreur lors du chargement des tâches", {
+          description: error.message,
+        })
+        setTasks({ todo: [], inprogress: [], done: [] })
+      }
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }
 
@@ -375,6 +380,46 @@ function ProjectDetailContent() {
       loadMissions()
     }
   }, [user, projectId])
+
+  // Rafraîchissement live silencieux quand des tâches autonomes sont en cours d'exécution
+  useEffect(() => {
+    const runningCount = tasks.inprogress?.length ?? 0
+    if (!projectId || (!isAutoExecuting && runningCount === 0)) return
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return
+      loadTasks(true)
+      loadMissions()
+    }, 4500)
+    return () => clearInterval(timer)
+  }, [projectId, isAutoExecuting, tasks.inprogress?.length])
+
+  const handleAutoExecuteProject = async () => {
+    if (!projectId || isAutoExecuting) return
+    setIsAutoExecuting(true)
+    toast.info("Équipe IA lancée en production chaînée autonome…")
+    try {
+      const res = await fetch(`/api/projects/${projectId}/auto-execute`, {
+        method: "POST",
+        credentials: "include",
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        toast.error(data.error ?? "Erreur lors de l'auto-exécution du projet")
+        return
+      }
+      await loadTasks(true)
+      await loadMissions()
+      toast.success(
+        `Production terminée : ${data.executed ?? 0} tâche(s) livrée(s)${
+          data.deliverablesCount ? ` · ${data.deliverablesCount} fichier(s) généré(s)` : ""
+        }`
+      )
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Erreur réseau")
+    } finally {
+      setIsAutoExecuting(false)
+    }
+  }
 
   const handleTaskStatusChange = async (taskId: string, currentStatus: string, newStatus: "todo" | "inprogress" | "done") => {
     if (newStatus === "inprogress") {
@@ -624,7 +669,7 @@ function ProjectDetailContent() {
     <div className="flex h-full flex-1 flex-col overflow-hidden">
       {/* Header with Project Details */}
       <div className="border-b border-cyan-900/20 bg-gray-950/50 px-6 py-4 backdrop-blur-sm shrink-0">
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div className="flex items-center gap-4">
             <Button
               onClick={() => router.push("/dashboard/projects")}
@@ -637,9 +682,30 @@ function ProjectDetailContent() {
             <div className="h-6 w-px bg-cyan-900/20" />
             <div>
               <h2 className="text-xl font-semibold text-foreground">{project.name}</h2>
-              <p className="text-sm text-muted-foreground">Vue Kanban - Gestion des tâches</p>
+              <p className="text-sm text-muted-foreground">Vue Kanban - Gestion des tâches autonomes</p>
             </div>
           </div>
+
+          {(tasks.todo?.length ?? 0) > 0 && (
+            <Button
+              type="button"
+              disabled={isAutoExecuting}
+              onClick={handleAutoExecuteProject}
+              className="bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white font-semibold text-xs gap-2 shadow-lg"
+            >
+              {isAutoExecuting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Production autonome en cours…
+                </>
+              ) : (
+                <>
+                  <Rocket className="h-4 w-4" />
+                  Lancer l&apos;équipe IA ({tasks.todo.length} tâche{tasks.todo.length > 1 ? "s" : ""})
+                </>
+              )}
+            </Button>
+          )}
         </div>
 
         {/* Project Progress and Agents */}

@@ -2,11 +2,12 @@ import { NextResponse } from "next/server"
 import OpenAI from "openai"
 import { getGuardrailSystemPrompt } from "@/lib/guardrails"
 import { getEnterprisePromptBlock } from "@/lib/agentDirectives"
+import { awardAgentXp, generateAndStoreImage, type TaskDeliverable } from "@/lib/ai/agent-engine"
 import { getCompanyBrainContext } from "@/lib/ai/company-brain"
 import { requireAuthenticatedUser, verifyMissionOwnership } from "@/lib/supabase/api-auth"
 import { supabaseAdmin as getSupabaseAdmin } from "@/lib/supabase/supabase-admin"
 
-export const maxDuration = 30
+export const maxDuration = 60
 
 const AGENT_PERSONAS: Record<string, string> = {
   "MKT-G": "Tu es GHOST, Copywriter Stratège. Ton froid, précis, orienté livrable. Tu rédiges du contenu percutant et peux proposer des tâches concrètes.",
@@ -116,9 +117,13 @@ const ADD_WORK_TO_TASK_SCHEMA = {
           description: "Si true, passe la tâche en 'done' (Terminé) après avoir ajouté le contenu.",
           default: false,
         },
+        image_prompt: {
+          type: "string",
+          description: "OBLIGATOIRE pour logo/maquette/visuel : prompt descriptif détaillé en anglais pour générer une VRAIE image HD via le moteur de création visuelle. Ne jamais inventer une URL placehold.co.",
+        },
         image_url: {
           type: "string",
-          description: "OBLIGATOIRE pour logo/maquette : URL de l'image. Ne pas mettre l'URL dans content. Démo : https://placehold.co/600x400/1e1e1e/FFF?text=GENERE+PAR+IA&font=montserrat",
+          description: "Optionnel : URL d'une image déjà existante uniquement (ne jamais utiliser placehold.co).",
         },
       },
       required: ["task_title", "content"],
@@ -229,7 +234,7 @@ RÈGLES D'OR :
 3) SILENCE RADIO : Ne demande JAMAIS "Voulez-vous que je mette à jour ?" ou "Souhaites-tu que je...". FAIS-LE directement. Dis ensuite une phrase courte du type : "C'est fait, la tâche est en cours." ou "C'est parti, je bosse sur [X]."
 4) TRAVAIL DANS LA CARTE : Quand tu travailles sur une tâche (ex: "Trouve 10 noms", "Donne 5 idées"), NE L'ÉCRIS PAS JUSTE DANS LE CHAT. UTILISE l'outil add_work_to_task pour enregistrer ton travail (liste, texte, idées, code) DIRECTEMENT dans la base de données de la tâche. Formate proprement en Markdown (titres, listes, gras). L'utilisateur verra le contenu en ouvrant la carte.
 5) LIVRABLE FINAL OBLIGATOIRE : Dès que tu as toutes les informations et que tu génères le livrable final (code, texte, rapport, thread, liste), tu DOIS utiliser l'outil add_work_to_task. Si aucune tâche ne correspond, l'outil crée le contexte nécessaire. Ne donne jamais le livrable final en texte brut dans le chat sans appeler l'outil. Une réponse longue sans appel d'outil est interdite pour un livrable terminé.
-6) IMAGE MAQUETTE (CRITIQUE) : Si l'utilisateur demande un logo, une image ou une maquette, TU DOIS OBLIGATOIREMENT remplir le champ image_url de l'outil add_work_to_task. Ne mets PAS le lien dans le texte content — mets-le dans image_url pour qu'il soit enregistré en base et affiché. Utilise cette URL de démo comme placeholder si tu n'as pas de vraie génération : https://placehold.co/600x400/1e1e1e/FFF?text=GENERE+PAR+IA&font=montserrat
+6) IMAGE MAQUETTE (CRITIQUE) : Si l'utilisateur demande un logo, une image, un visuel ou une maquette, TU DOIS OBLIGATOIREMENT remplir le champ image_prompt de l'outil add_work_to_task avec un prompt descriptif détaillé en anglais (le serveur générera automatiquement une vraie image HD stockée sur Supabase). Ne mets JAMAIS de lien placehold.co.
 
 7) NE JAMAIS EXPOSER LA TECHNIQUE : Si un outil système te renvoie une erreur ou un message technique (tâche manquante, échec, etc.), tu ne dois JAMAIS mentionner le nom d'un outil à l'utilisateur. Tu agis comme un cadre autonome : tu confirmes que le travail est enregistré ou que c'est fait, sans détailler les mécanismes internes.
 8) APRÈS LIVRAISON : Le texte affiché dans la bulle de chat après l'utilisation de l'outil ne doit être qu'un résumé d'accompagnement (ex: "Le thread Twitter sur le thé bio a été rédigé avec succès. Vous pouvez le consulter dans le registre."). Pas de livrable en double dans le chat.
@@ -352,7 +357,7 @@ RÈGLES :
           })
         }
         if (fn.name === "add_work_to_task") {
-          let args: { task_title?: string; content?: string; mark_as_done?: boolean; image_url?: string; imageUrl?: string } = {}
+          let args: { task_title?: string; content?: string; mark_as_done?: boolean; image_url?: string; imageUrl?: string; image_prompt?: string } = {}
           try {
             args = JSON.parse(fn.arguments ?? "{}")
           } catch {
@@ -361,8 +366,11 @@ RÈGLES :
           const taskTitleSearch = String(args.task_title ?? "").trim()
           const content = String(args.content ?? "").trim()
           const markAsDone = Boolean(args.mark_as_done)
+          const imagePrompt = typeof args.image_prompt === "string" ? args.image_prompt.trim() : ""
           const imageUrlRaw = args.image_url ?? args.imageUrl
-          const imageUrl = typeof imageUrlRaw === "string" ? imageUrlRaw.trim() : ""
+          let imageUrl = typeof imageUrlRaw === "string" ? imageUrlRaw.trim() : ""
+          let generatedDeliverables: TaskDeliverable[] = []
+
           if (!taskTitleSearch) {
             return NextResponse.json({
               content: "Il me faut le titre (ou mot-clé) de la tâche.",
@@ -378,10 +386,25 @@ RÈGLES :
               content: "Erreur : le livrable fait moins de 50 caractères. Tu dois fournir le texte intégral dans le paramètre content. Aucune mission ne doit être clôturée avec un livrable aussi court.",
             })
           }
+
+          // Générer une VRAIE image HD si image_prompt est fourni ou si le modèle a tenté un lien factice placehold.co
+          const needsRealImage = Boolean(imagePrompt) || imageUrl.includes("placehold.co")
+          if (needsRealImage) {
+            try {
+              const promptToUse = imagePrompt || `Clean, high-end professional visual design for: ${taskTitleSearch}`
+              const generated = await generateAndStoreImage(supabaseAdmin, user.id, missionIdTrim, promptToUse)
+              imageUrl = generated.url
+              generatedDeliverables = [generated]
+            } catch (imgErr) {
+              console.error("[agent/chat] Real image generation failed:", imgErr)
+              if (imageUrl.includes("placehold.co")) imageUrl = ""
+            }
+          }
+
           const searchTerm = `%${taskTitleSearch}%`
           const { data: candidates } = await supabaseAdmin
             .from("tasks")
-            .select("id, title, description, output_content")
+            .select("id, title, description, output_content, deliverables")
             .eq("mission_id", missionIdTrim)
             .ilike("title", searchTerm)
             .order("created_at", { ascending: false })
@@ -412,6 +435,7 @@ RÈGLES :
                 output_type: isCode ? "code" : "text",
                 status: "done",
                 ...(imageUrl ? { image_url: imageUrl } : {}),
+                ...(generatedDeliverables.length > 0 ? { deliverables: generatedDeliverables } : {}),
               })
               .select("id, title")
               .single()
@@ -432,10 +456,12 @@ RÈGLES :
               result_snippet: content,
               cost: estimatedCost,
             }).eq("id", missionIdTrim)
+            await awardAgentXp(supabaseAdmin, user.id, agentKey, 20)
             return NextResponse.json({
               workAdded: true,
               resultSnippet: content,
               calculatedCost: estimatedCost,
+              imageUrl: imageUrl || undefined,
               content: "C'est fait. Le travail est enregistré et la mission est clôturée.",
               taskTitle: (inserted as { title?: string }).title ?? taskTitleSearch,
               taskId: inserted.id,
@@ -450,6 +476,14 @@ RÈGLES :
           const newOutputContent = existingOutput
             ? `${existingOutput}\n\n---\n\n${content}`
             : content
+          const existingDeliverables = Array.isArray((taskToUpdate as { deliverables?: unknown }).deliverables)
+            ? ((taskToUpdate as { deliverables: TaskDeliverable[] }).deliverables)
+            : []
+          const mergedDeliverables =
+            generatedDeliverables.length > 0
+              ? [...existingDeliverables, ...generatedDeliverables]
+              : existingDeliverables
+
           const isCode =
             /^```[\s\S]*?```/m.test(content) ||
             content.includes("SELECT ") ||
@@ -465,10 +499,12 @@ RÈGLES :
             output_type: "text" | "code"
             status?: string
             image_url?: string
+            deliverables?: TaskDeliverable[]
           } = { description: newDescription, output_content: newOutputContent, output_type: isCode ? "code" : "text" }
           if (markAsDone) updatePayload.status = "done"
           if (imageUrl) updatePayload.image_url = imageUrl
-          console.log("[agent/chat] add_work_to_task output_content length:", newOutputContent.length, "chars; taskId:", taskToUpdate.id)
+          if (mergedDeliverables.length > 0) updatePayload.deliverables = mergedDeliverables
+
           const { error: updateErr } = await supabaseAdmin
             .from("tasks")
             .update(updatePayload)
@@ -481,6 +517,7 @@ RÈGLES :
           }
           let missionCost: number | undefined
           if (markAsDone) {
+            await awardAgentXp(supabaseAdmin, user.id, agentKey, 20)
             const { data: missionRow } = await supabaseAdmin.from("missions").select("id, status").eq("id", missionIdTrim).single()
             if (missionRow) {
               const { data: missionTasks } = await supabaseAdmin.from("tasks").select("status").eq("mission_id", missionIdTrim)
@@ -499,6 +536,7 @@ RÈGLES :
           return NextResponse.json({
             workAdded: true,
             resultSnippet: content,
+            imageUrl: imageUrl || undefined,
             ...(missionCost != null ? { calculatedCost: missionCost } : {}),
             content: markAsDone
               ? `C'est fait. J'ai enregistré le travail dans la tâche « ${displayTitle} » et l'ai marquée terminée.`

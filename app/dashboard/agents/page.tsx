@@ -109,6 +109,11 @@ export default function MyAgentsPage() {
         {agents.map((agent) => {
           const theme = getAgentTheme(agent.id)
           const isWorking = agent.status === 'active'
+          const totalXp = Number(agent.xp ?? 0)
+          const level = Number(agent.level ?? Math.max(1, Math.floor(totalXp / 100) + 1))
+          const xpInLevel = totalXp % 100
+          const tasksDone = Number(agent.tasksCompleted ?? 0)
+          const hasDirective = Boolean((agentDirectives[agent.id.toLowerCase()] ?? '').trim())
           return (
             <div
               key={agent.id}
@@ -130,7 +135,7 @@ export default function MyAgentsPage() {
                     <div className="flex-1 min-w-0">
                       <h3 className="font-bold text-lg md:text-xl mb-1 truncate">{agent.name}</h3>
                       <p className="text-xs text-slate-400 truncate">{agent.role}</p>
-                      <div className="flex items-center gap-2 mt-2">
+                      <div className="flex flex-wrap items-center gap-1.5 mt-2">
                         <span
                           className={`inline-flex items-center gap-1 text-xs font-bold uppercase px-2 py-0.5 rounded ${
                             isWorking ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-600/30 text-slate-400'
@@ -139,23 +144,28 @@ export default function MyAgentsPage() {
                           <Activity size={10} />
                           {agent.status === 'active' ? t.dashboard.agents.statusWorking : agent.status === 'idle' ? t.dashboard.agents.statusStandby : agent.status}
                         </span>
-                        <span className="text-xs px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-400 font-bold">
-                          {t.dashboard.agents.level}
+                        <span className="text-xs px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 font-bold">
+                          Niv. {level}
                         </span>
+                        {hasDirective && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 font-semibold">
+                            Protocole actif
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
                 </div>
-                {/* Barre XP visuelle (Niveau 1 = 0%) */}
+                {/* Barre XP réelle (Supabase public.agents) */}
                 <div className="mb-4">
-                  <div className="flex justify-between text-xs text-slate-500 mb-1">
-                    <span>XP</span>
-                    <span>0 / 100</span>
+                  <div className="flex justify-between text-xs text-slate-400 mb-1">
+                    <span>XP · {tasksDone} mission{tasksDone > 1 ? 's' : ''} livrée{tasksDone > 1 ? 's' : ''}</span>
+                    <span className="font-mono text-indigo-300">{xpInLevel} / 100</span>
                   </div>
                   <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
                     <div
-                      className="h-full bg-gradient-to-r from-indigo-500 to-purple-500 transition-all"
-                      style={{ width: '0%' }}
+                      className="h-full bg-gradient-to-r from-indigo-500 via-cyan-400 to-purple-500 transition-all duration-500"
+                      style={{ width: `${xpInLevel}%` }}
                     />
                   </div>
                 </div>

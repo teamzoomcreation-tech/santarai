@@ -29,6 +29,8 @@ export interface Agent {
   }
   tasksCompleted: number
   efficiency: number
+  xp?: number
+  level?: number
 }
 
 interface MyAgentsViewProps {

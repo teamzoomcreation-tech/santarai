@@ -59,14 +59,17 @@ function mapRowToAgent(row: {
   return null
 }
 
-// user_agents : uniquement user_id + agent_id (catalog id). Pas de join pour éviter 400 si schéma diffère.
+// user_agents + fusion des stats réelles (xp, level, tasks_completed, efficiency) depuis public.agents
 export async function getAgents(userId: string): Promise<Agent[]> {
   if (!userId) return []
   try {
-    const { data: userAgents, error } = await supabase
-      .from("user_agents")
-      .select("agent_id")
-      .eq("user_id", userId)
+    const [{ data: userAgents, error }, { data: agentStats }] = await Promise.all([
+      supabase.from("user_agents").select("agent_id").eq("user_id", userId),
+      supabase
+        .from("agents")
+        .select("id, name, status, tasks_completed, efficiency, xp, level")
+        .eq("user_id", userId),
+    ])
 
     if (error) {
       console.warn("getAgents user_agents:", error.message)
@@ -74,9 +77,31 @@ export async function getAgents(userId: string): Promise<Agent[]> {
     }
 
     if (!userAgents?.length) return []
+
+    const statsByName = new Map<
+      string,
+      { status?: string; tasks_completed?: number; efficiency?: number; xp?: number; level?: number }
+    >()
+    for (const row of agentStats ?? []) {
+      if (row.name) statsByName.set(String(row.name).toUpperCase(), row)
+    }
+
     return userAgents
-      .map((r: { agent_id: string }) => mapRowToAgent({ agent_id: r.agent_id }))
-      .filter((a): a is Agent => a != null)
+      .map((r: { agent_id: string }): Agent | null => {
+        const mapped = mapRowToAgent({ agent_id: r.agent_id })
+        if (!mapped) return null
+        const stats = statsByName.get(mapped.name.toUpperCase())
+        const xp = Number(stats?.xp ?? 0)
+        const level = Number(stats?.level ?? Math.max(1, Math.floor(xp / 100) + 1))
+        return {
+          ...mapped,
+          tasksCompleted: Number(stats?.tasks_completed ?? mapped.tasksCompleted ?? 0),
+          efficiency: Number(stats?.efficiency ?? mapped.efficiency ?? 85),
+          xp,
+          level,
+        }
+      })
+      .filter((a): a is Agent => a !== null)
   } catch (e) {
     console.error("getAgents:", e)
     return []
@@ -442,7 +467,7 @@ export async function getTasks(projectId: string): Promise<{
 
     const { data, error } = await supabase
       .from("tasks")
-      .select("id, title, status, mission_id, description, image_url, agent_id, output_content, output_type")
+      .select("id, title, status, mission_id, description, image_url, agent_id, output_content, output_type, deliverables, execution_steps")
       .in("mission_id", missionIds)
       .order("created_at", { ascending: false })
 
@@ -468,6 +493,8 @@ export async function getTasks(projectId: string): Promise<{
         image_url: task.image_url ?? undefined,
         output_content: task.output_content ?? null,
         output_type: task.output_type ?? null,
+        deliverables: Array.isArray(task.deliverables) ? task.deliverables : [],
+        execution_steps: Array.isArray(task.execution_steps) ? task.execution_steps : [],
         dueDate: "",
         tag: "Task",
         tagColor: "cyan",
