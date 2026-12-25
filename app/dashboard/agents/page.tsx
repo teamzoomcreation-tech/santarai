@@ -42,18 +42,23 @@ export default function MyAgentsPage() {
   const { agents: contextAgents, removeAgent: contextRemoveAgent } = useAgents()
   const agents = contextAgents ?? []
   const dashboardAgents = useDashboardStore((s) => s.agents)
+  const agentDirectives = useDashboardStore((s) => s.agentDirectives)
   const terminateContract = useDashboardStore((s) => s.terminateContract)
   const syncAgentsFromSupabase = useDashboardStore((s) => s.syncAgentsFromSupabase)
-  const updateAgentDirectives = useDashboardStore((s) => s.updateAgentDirectives)
+  const saveAgentDirective = useDashboardStore((s) => s.saveAgentDirective)
   const setSelectedAgent = useAgentStore((s) => s.setSelectedAgent)
   const { user } = useAuth()
 
   const [configuringAgent, setConfiguringAgent] = useState<AgentDisplay | null>(null)
   const [directiveInput, setDirectiveInput] = useState('')
+  const [savingDirective, setSavingDirective] = useState(false)
 
   const handleOpenChannel = (agent: { id: string; name: string; role: string }) => {
     const dashboardAgent = dashboardAgents.find((a) => a.id === agent.id)
-    const directive = dashboardAgent?.userDirectives ?? dashboardAgent?.customDirective
+    const directive =
+      agentDirectives[agent.id.toLowerCase()] ??
+      dashboardAgent?.userDirectives ??
+      dashboardAgent?.customDirective
     setSelectedAgent(mapDashboardAgentToChatAgent({ ...agent, userDirectives: directive, customDirective: directive }))
   }
 
@@ -69,8 +74,9 @@ export default function MyAgentsPage() {
   }
 
   const openConfig = (agent: AgentDisplay) => {
+    const saved = agentDirectives[agent.id.toLowerCase()] ?? agent.userDirectives ?? agent.customDirective ?? ''
     setConfiguringAgent(agent)
-    setDirectiveInput(agent.customDirective ?? '')
+    setDirectiveInput(saved)
   }
 
   const closeConfig = () => {
@@ -78,12 +84,18 @@ export default function MyAgentsPage() {
     setDirectiveInput('')
   }
 
-  const handleSaveDirective = () => {
-    if (!configuringAgent) return
-    updateAgentDirectives(configuringAgent.id, directiveInput)
-    setConfiguringAgent(null)
-    setDirectiveInput('')
-    toast.success(t.dashboard.toast.directivesUpdated)
+  const handleSaveDirective = async () => {
+    if (!configuringAgent || savingDirective) return
+    setSavingDirective(true)
+    const ok = await saveAgentDirective(configuringAgent.id, directiveInput)
+    setSavingDirective(false)
+    if (ok) {
+      setConfiguringAgent(null)
+      setDirectiveInput('')
+      toast.success(t.dashboard.toast.directivesUpdated)
+    } else {
+      toast.error('Impossible de sauvegarder les directives en base.')
+    }
   }
 
   return (

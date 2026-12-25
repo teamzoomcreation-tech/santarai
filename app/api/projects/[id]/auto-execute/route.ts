@@ -7,6 +7,7 @@
 import { NextResponse } from 'next/server'
 import OpenAI from 'openai'
 import { getEnterprisePromptBlock } from '@/lib/agentDirectives'
+import { getCompanyBrainContext } from '@/lib/ai/company-brain'
 import { requireAuthenticatedUser, verifyProjectOwnership } from '@/lib/supabase/api-auth'
 import { supabaseAdmin } from '@/lib/supabase/supabase-admin'
 
@@ -17,6 +18,7 @@ const CONCURRENT_LIMIT = 3
 async function executeOneTask(
   supabase: any,
   openai: OpenAI,
+  userId: string,
   task: any
 ): Promise<{ id: string; success: boolean; error?: string }> {
   try {
@@ -25,9 +27,16 @@ async function executeOneTask(
       (task.title as string) ||
       'Complète cette tâche selon les directives du projet.'
     const agentRole = (task.agent_name as string) || 'Assistant IA SantarAI'
-    const enterpriseBlock = getEnterprisePromptBlock(task.agent_name ?? task.agent_id)
+    const agentIdentifier = task.agent_name ?? task.agent_id
+    const enterpriseBlock = getEnterprisePromptBlock(agentIdentifier)
+    const brain = await getCompanyBrainContext(
+      supabase,
+      userId,
+      `${String(task.title ?? '')} ${instruction}`,
+      agentIdentifier
+    )
 
-    const systemPrompt = `${enterpriseBlock ? `${enterpriseBlock}\n\n` : ''}Tu es un expert d'élite de l'agence virtuelle SantarAI. Tu produis des livrables B2B haut de gamme.
+    const systemPrompt = `${enterpriseBlock ? `${enterpriseBlock}\n\n` : ''}${brain.promptBlock ? `${brain.promptBlock}\n\n` : ''}Tu es un expert d'élite de l'agence virtuelle SantarAI. Tu produis des livrables B2B haut de gamme.
 
 RÈGLES ABSOLUES :
 1. AUCUN style conversationnel. Ton direct, sec, orienté résultat. Pas de bonjour, pas de "Voici".
@@ -159,7 +168,7 @@ export async function POST(
   for (let i = 0; i < tasks.length; i += CONCURRENT_LIMIT) {
     const batch = tasks.slice(i, i + CONCURRENT_LIMIT)
     const settled = await Promise.allSettled(
-      batch.map((task) => executeOneTask(supabase, openai, task))
+      batch.map((task) => executeOneTask(supabase, openai, user.id, task))
     )
     for (const r of settled) {
       results.push(

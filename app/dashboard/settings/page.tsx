@@ -29,7 +29,7 @@ export default function SettingsPage() {
   const t = translations[currentLang] ?? translations.fr
   const { userSettings, updateSettings, addLog } = useAgentStore()
   const settings = useDashboardStore((s) => s.settings)
-  const updateDashboardSettings = useDashboardStore((s) => s.updateSettings)
+  const saveCompanySettings = useDashboardStore((s) => s.saveCompanySettings)
   const toggleNotification = useDashboardStore((s) => s.toggleNotification)
   const resetSystem = useDashboardStore((s) => s.resetSystem)
 
@@ -86,9 +86,13 @@ export default function SettingsPage() {
     }
   }, [userSettings])
 
-  const handleSaveProfile = () => {
-    updateDashboardSettings(formData)
-    toast.success(t.dashboard.toast.profileSaved)
+  const handleSaveProfile = async () => {
+    const ok = await saveCompanySettings(formData)
+    if (ok) {
+      toast.success(t.dashboard.toast.profileSaved)
+    } else {
+      toast.error('Impossible de sauvegarder le profil entreprise.')
+    }
   }
 
   const handlePushToggle = () => {

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import { MARKET_CATALOG, type MarketAgent, type MarketCategory } from '@/lib/catalog'
+import { recordTransaction } from '@/lib/ai/company-brain'
 import { requireAuthenticatedUser } from '@/lib/supabase/api-auth'
 import { supabaseAdmin } from '@/lib/supabase/supabase-admin'
 import { creditTreasury, debitTreasury, getTreasury } from '@/lib/supabase/user-balance'
@@ -140,6 +141,19 @@ export async function POST(req: Request) {
         console.error('[api/agents/recruit] Sync table agents échouée:', agentsErr.message)
       }
     }
+
+    const description =
+      agentsToBuy.length === 1
+        ? `Recrutement ${agentsToBuy[0].name}`
+        : `Déploiement équipe (${agentsToBuy.map((a) => a.name).join(', ')})`
+
+    await recordTransaction(admin, {
+      userId: user.id,
+      amount: totalCost,
+      type: 'DEBIT',
+      description,
+      metadata: { agentIds: agentsToBuy.map((a) => a.id) },
+    })
 
     return NextResponse.json({
       ok: true,

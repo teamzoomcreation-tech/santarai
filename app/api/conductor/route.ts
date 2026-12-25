@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import OpenAI from 'openai'
 import { MARKET_CATALOG } from '@/lib/catalog'
+import { getCompanyBrainContext, recordTransaction } from '@/lib/ai/company-brain'
 import { requireAuthenticatedUser } from '@/lib/supabase/api-auth'
 import { supabaseAdmin } from '@/lib/supabase/supabase-admin'
 import { creditTreasury, debitTreasury, getTreasury } from '@/lib/supabase/user-balance'
@@ -11,21 +12,17 @@ const AGENT_COST = 15_000 // TK par agent recruté (fallback si non trouvé au c
 
 function buildConductorPrompt(
   myAgents: { id: string; name: string; role: string }[],
-  resources: { title?: string; file_type?: string; file_url?: string }[]
+  resources: { title?: string; file_type?: string; file_url?: string }[],
+  companyBrainBlock?: string
 ) {
   const agentsJson = JSON.stringify(myAgents)
-  const knowledgeBaseSection =
-    resources.length > 0
+  const knowledgeBaseSection = companyBrainBlock
+    ? `${companyBrainBlock}\n`
+    : resources.length > 0
       ? `---
 BASE DE CONNAISSANCES (LIBRARY):
 Voici les fichiers disponibles dans l'entreprise :
 ${resources.map((r) => `- [${r.file_type || 'fichier'}] ${r.title}`).join('\n')}
-
-INSTRUCTION DE FILTRAGE SÉMANTIQUE (CRITIQUE) :
-1. Analyse le titre des fichiers par rapport à l'objectif du projet.
-2. Si un fichier est PERTINENT (ex: 'Charte Graphique' pour un logo), tu DOIS le mentionner dans la description de la tâche.
-   -> Format : "Se référer au document : [Nom_du_fichier]"
-3. Si un fichier est HORS-SUJET (ex: 'Recette Cuisine' pour un projet Tech), IGNORE-LE totalement. Ne le mentionne pas.
 ---
 `
       : ''
@@ -60,7 +57,7 @@ STRUCTURE OBLIGATOIRE :
   "required_roles": ["TECH", "MARKETING"],
   "description": "Courte description",
   "missions": [
-    { "title": "Titre", "assigned_agent_id": "<UUID ou null>", "description": "Ce que l'agent doit faire", "estimatedTokens": 1000 }
+    { "title": "Titre", "assigned_agent_id": "<UUID ou null>", "description": "Ce que l'agent doit faire (en t'appuyant sur le Cerveau d'Entreprise si pertinent)", "estimatedTokens": 1000 }
   ]
 }
 - Réponds UNIQUEMENT avec ce JSON, pas de markdown, pas de bloc code.
@@ -135,7 +132,8 @@ export async function POST(req: Request) {
     if (mode === 'execute') {
       projectData = plan
     } else {
-      const systemPrompt = buildConductorPrompt(agents, resources)
+      const brain = await getCompanyBrainContext(admin, userId, String(prompt))
+      const systemPrompt = buildConductorPrompt(agents, resources, brain.promptBlock)
       const openai = new OpenAI({ apiKey: openaiKey })
       const completion = await openai.chat.completions.create({
         model: 'gpt-4o',
@@ -459,6 +457,22 @@ export async function POST(req: Request) {
           { status: 400 }
         )
       }
+    }
+
+    if (totalToDebit > 0) {
+      await recordTransaction(admin, {
+        userId,
+        amount: totalToDebit,
+        type: 'DEBIT',
+        description: `Déploiement projet : ${projectName}`,
+        reference: project.id,
+        metadata: {
+          projectId: project.id,
+          recruitedAgents: nouveauxAgentsARecruter,
+          agentCost: totalAgentCost,
+          missionCost,
+        },
+      })
     }
 
     return NextResponse.json({

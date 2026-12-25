@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import OpenAI from 'openai'
 import { getEnterprisePromptBlock } from '@/lib/agentDirectives'
+import { getCompanyBrainContext } from '@/lib/ai/company-brain'
 import { requireAuthenticatedUser, verifyTaskOwnership } from '@/lib/supabase/api-auth'
 import { supabaseAdmin } from '@/lib/supabase/supabase-admin'
 
@@ -46,11 +47,16 @@ export async function POST(req: Request) {
     const task = ownership.task
     const prompt = String(instruction ?? task.description ?? task.title ?? '').trim() || String(task.title ?? '')
     const role = String(agentRole ?? 'Assistant polyvalent').trim()
-    const enterpriseBlock = getEnterprisePromptBlock(
-      typeof task.agent_id === 'string' ? task.agent_id : undefined
+    const agentIdentifier = typeof task.agent_id === 'string' ? task.agent_id : undefined
+    const enterpriseBlock = getEnterprisePromptBlock(agentIdentifier)
+    const brain = await getCompanyBrainContext(
+      admin,
+      user.id,
+      `${String(task.title ?? '')} ${prompt}`,
+      agentIdentifier
     )
 
-    const systemPrompt = `${enterpriseBlock ? `${enterpriseBlock}\n\n` : ''}Tu es un expert d'élite de l'agence virtuelle SantarAI. Tu produis des livrables B2B haut de gamme.
+    const systemPrompt = `${enterpriseBlock ? `${enterpriseBlock}\n\n` : ''}${brain.promptBlock ? `${brain.promptBlock}\n\n` : ''}Tu es un expert d'élite de l'agence virtuelle SantarAI. Tu produis des livrables B2B haut de gamme.
 
 RÈGLES ABSOLUES :
 1. AUCUN style conversationnel. Ne dis jamais bonjour, ni "Voici le travail", ni "J'ai préparé pour vous". Ne dis jamais "En tant qu'IA" ou t'excuser de manière robotique.

@@ -18,6 +18,7 @@ import { NextResponse } from 'next/server'
 import Stripe from 'stripe'
 import { createClient } from '@supabase/supabase-js'
 import { setPlan, type PlanTier } from '@/lib/supabase/user-balance'
+import { recordTransaction } from '@/lib/ai/company-brain'
 
 const PLAN_TOKENS: Record<string, number> = {
   STARTER: 500_000,
@@ -92,6 +93,15 @@ export async function POST(req: Request) {
         console.error('[stripe/webhook] Erreur setPlan:', result.error)
         return NextResponse.json({ error: 'Erreur mise à jour plan' }, { status: 500 })
       }
+
+      await recordTransaction(adminSupabase, {
+        userId,
+        amount: expectedTokens,
+        type: 'CREDIT',
+        description: `Abonnement ${planName} (Stripe)`,
+        reference: session.id,
+        metadata: { planName, stripeEventId: event.id },
+      })
 
       console.info(`[stripe/webhook] Plan ${planName} activé pour user ${userId} (+${expectedTokens} TK)`)
     } catch (err) {

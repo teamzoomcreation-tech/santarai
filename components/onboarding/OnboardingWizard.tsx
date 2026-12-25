@@ -45,7 +45,7 @@ interface OnboardingWizardProps {
 export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
   const router = useRouter()
   const { user } = useAuth()
-  const updateSettings = useDashboardStore((s) => s.updateSettings)
+  const saveCompanySettings = useDashboardStore((s) => s.saveCompanySettings)
 
   const [step, setStep] = useState(0)
   const [sector, setSector] = useState('')
@@ -79,8 +79,8 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
     }
   }
 
-  const handleComplete = () => {
-    updateSettings({
+  const handleComplete = async () => {
+    await saveCompanySettings({
       name: companyName,
       website,
       industry: sector,

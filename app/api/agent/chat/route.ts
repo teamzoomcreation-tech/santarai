@@ -2,6 +2,7 @@ import { NextResponse } from "next/server"
 import OpenAI from "openai"
 import { getGuardrailSystemPrompt } from "@/lib/guardrails"
 import { getEnterprisePromptBlock } from "@/lib/agentDirectives"
+import { getCompanyBrainContext } from "@/lib/ai/company-brain"
 import { requireAuthenticatedUser, verifyMissionOwnership } from "@/lib/supabase/api-auth"
 import { supabaseAdmin as getSupabaseAdmin } from "@/lib/supabase/supabase-admin"
 
@@ -202,7 +203,13 @@ export async function POST(req: Request) {
     const persona = AGENT_PERSONAS[agentKey] ?? AGENT_PERSONAS.ZEN
     const guardrail = getGuardrailSystemPrompt(agentId)
     const enterpriseBlock = getEnterprisePromptBlock(agentId)
-    const systemPrompt = `${guardrail}${enterpriseBlock ? `${enterpriseBlock}\n\n` : ""}${persona}
+    const brain = await getCompanyBrainContext(
+      supabaseAdmin,
+      user.id,
+      `${mission.title ?? ""} ${message}`,
+      agentId
+    )
+    const systemPrompt = `${guardrail}${enterpriseBlock ? `${enterpriseBlock}\n\n` : ""}${brain.promptBlock ? `${brain.promptBlock}\n\n` : ""}${persona}
 
 Contexte de la mission :
 - Titre : ${mission.title ?? "Sans titre"}

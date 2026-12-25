@@ -1,7 +1,10 @@
 import { openai } from '@ai-sdk/openai'
 import { streamText } from 'ai'
 import { getGuardrailSystemPrompt } from '@/lib/guardrails'
+import { getEnterprisePromptBlock } from '@/lib/agentDirectives'
+import { getCompanyBrainContext } from '@/lib/ai/company-brain'
 import { requireAuthenticatedUser } from '@/lib/supabase/api-auth'
+import { supabaseAdmin } from '@/lib/supabase/supabase-admin'
 
 export const maxDuration = 30
 
@@ -15,13 +18,33 @@ export async function POST(req: Request) {
 
     const agentId = agent?.id ?? body.agentId ?? undefined
     const guardrail = getGuardrailSystemPrompt(agentId)
+    const enterpriseBlock = agentId && agentId !== 'system' ? getEnterprisePromptBlock(agentId) : ''
+
+    const lastUserMessage = Array.isArray(messages)
+      ? [...messages].reverse().find((m) => m?.role === 'user')?.content ?? ''
+      : ''
+
+    let companyBrainBlock = ''
+    try {
+      const brain = await getCompanyBrainContext(
+        supabaseAdmin(),
+        auth.user.id,
+        typeof lastUserMessage === 'string' ? lastUserMessage : '',
+        agentId && agentId !== 'system' ? agentId : undefined
+      )
+      companyBrainBlock = brain.promptBlock
+    } catch (brainErr) {
+      console.error('[api/chat] Company brain load skipped:', brainErr)
+    }
 
     const systemPersona =
       agent?.systemPrompt ||
       agent?.prompt ||
       `Tu es un assistant expert nommé ${agent?.name || 'GHOST'}.`
 
-    const system = guardrail ? guardrail + systemPersona : systemPersona
+    const system = [guardrail, enterpriseBlock, companyBrainBlock, systemPersona]
+      .filter((s) => typeof s === 'string' && s.trim().length > 0)
+      .join('\n\n')
 
     const result = await streamText({
       model: openai('gpt-4o'),

@@ -23,15 +23,20 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const tick = useDashboardStore((s) => s.tick)
   const fetchTreasury = useDashboardStore((s) => s.fetchTreasury)
   const syncAgentsFromSupabase = useDashboardStore((s) => s.syncAgentsFromSupabase)
+  const fetchCompanySettings = useDashboardStore((s) => s.fetchCompanySettings)
+  const fetchTransactions = useDashboardStore((s) => s.fetchTransactions)
+  const fetchAgentDirectives = useDashboardStore((s) => s.fetchAgentDirectives)
 
   useEffect(() => {
     if (user?.id) {
       fetchTreasury(user.id)
-      syncAgentsFromSupabase(user.id)
+      fetchAgentDirectives().then(() => syncAgentsFromSupabase(user.id))
+      fetchCompanySettings()
+      fetchTransactions()
     } else {
       useDashboardStore.setState({ treasuryLoading: false })
     }
-  }, [user?.id, fetchTreasury, syncAgentsFromSupabase])
+  }, [user?.id, fetchTreasury, syncAgentsFromSupabase, fetchCompanySettings, fetchTransactions, fetchAgentDirectives])
 
   useEffect(() => {
     if (selectedAgent && selectedAgent.id !== 'system') {

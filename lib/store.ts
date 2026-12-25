@@ -144,6 +144,7 @@ interface DashboardState {
   projects: Project[]
   activeProject: Project | null
   settings: CompanySettings
+  agentDirectives: Record<string, string>
   subscriptionTier: SubscriptionTier
   processUserRequest: (agentName: string, userMessage: string) => void
   tick: () => void
@@ -153,7 +154,10 @@ interface DashboardState {
   terminateContract: (agentId: string) => void
   updateAgentDirective: (agentId: string, directive: string) => void
   updateAgentDirectives: (agentId: string, directives: string) => void
+  fetchAgentDirectives: () => Promise<void>
+  saveAgentDirective: (agentId: string, directives: string) => Promise<boolean>
   addTransaction: (amount: number, type: TransactionType, description: string) => void
+  fetchTransactions: () => Promise<void>
   deductTreasury: (amount: number) => void
   fetchTreasury: (userId: string) => Promise<void>
   setTreasury: (amount: number) => void
@@ -163,6 +167,8 @@ interface DashboardState {
   markMissionAsRead: (id: string) => void
   deleteMission: (id: string) => void
   updateSettings: (newSettings: Partial<CompanySettings>) => void
+  fetchCompanySettings: () => Promise<void>
+  saveCompanySettings: (newSettings: Partial<CompanySettings>) => Promise<boolean>
   toggleNotification: (key: keyof NotificationSettings) => void
   updateSubscription: (tier: SubscriptionTier, options?: { source?: 'stripe' }) => void
   resetSystem: () => void
@@ -209,6 +215,7 @@ export const useDashboardStore = create<DashboardState>()((set, get) => ({
       projects: [],
       activeProject: null,
       settings: INITIAL_SETTINGS,
+      agentDirectives: {},
       subscriptionTier: 'FREE',
       activeChatAgentId: null,
       missionsUnreadCount: 0,
@@ -234,14 +241,19 @@ export const useDashboardStore = create<DashboardState>()((set, get) => ({
         if (!userId) return
         try {
           const data = await getAgents(userId)
-          const mapped: Agent[] = data.map((a) => ({
-            id: a.id,
-            name: a.name,
-            role: a.role,
-            status: (a.status === 'active' ? 'Working' : 'Standby') as Agent['status'],
-            currentTask: null,
-            progress: 0,
-          }))
+          const directivesMap = get().agentDirectives
+          const mapped: Agent[] = data.map((a) => {
+            const savedDir = directivesMap[a.id.toLowerCase()] ?? ''
+            return {
+              id: a.id,
+              name: a.name,
+              role: a.role,
+              status: (a.status === 'active' ? 'Working' : 'Standby') as Agent['status'],
+              currentTask: null,
+              progress: 0,
+              ...(savedDir ? { userDirectives: savedDir, customDirective: savedDir } : {}),
+            }
+          })
           set({ agents: mapped })
         } catch (err) {
           console.error('syncAgentsFromSupabase:', err)
@@ -259,6 +271,19 @@ export const useDashboardStore = create<DashboardState>()((set, get) => ({
         set((state) => ({ transactions: [tx, ...state.transactions].slice(0, 500) }))
       },
 
+      fetchTransactions: async () => {
+        try {
+          const res = await fetch('/api/wallet/transactions')
+          if (!res.ok) return
+          const json = await res.json().catch(() => ({}))
+          if (Array.isArray(json.transactions)) {
+            set({ transactions: json.transactions })
+          }
+        } catch (err) {
+          console.error('[fetchTransactions] Erreur:', err)
+        }
+      },
+
       deductTreasury: (amount) => {
         set((state) => ({
           tokens: Math.max(0, state.tokens - amount),
@@ -272,7 +297,6 @@ export const useDashboardStore = create<DashboardState>()((set, get) => ({
         }
         try {
           set({ treasuryLoading: true })
-          // Charger trésorerie ET plan en parallèle depuis user_balance
           const [treasury, plan] = await Promise.all([
             getTreasury(supabase, userId),
             getPlan(supabase, userId),
@@ -293,15 +317,89 @@ export const useDashboardStore = create<DashboardState>()((set, get) => ({
         set({ settings: { ...state.settings, ...newSettings } })
       },
 
+      fetchCompanySettings: async () => {
+        try {
+          const res = await fetch('/api/company/settings')
+          if (!res.ok) return
+          const json = await res.json().catch(() => ({}))
+          if (json.settings && typeof json.settings === 'object') {
+            set((state) => ({ settings: { ...state.settings, ...json.settings } }))
+          }
+        } catch (err) {
+          console.error('[fetchCompanySettings] Erreur:', err)
+        }
+      },
+
+      saveCompanySettings: async (newSettings) => {
+        const merged = { ...get().settings, ...newSettings }
+        set({ settings: merged })
+        try {
+          const res = await fetch('/api/company/settings', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(merged),
+          })
+          return res.ok
+        } catch (err) {
+          console.error('[saveCompanySettings] Erreur:', err)
+          return false
+        }
+      },
+
+      fetchAgentDirectives: async () => {
+        try {
+          const res = await fetch('/api/agents/directives')
+          if (!res.ok) return
+          const json = await res.json().catch(() => ({}))
+          if (json.directives && typeof json.directives === 'object') {
+            const map = json.directives as Record<string, string>
+            set((state) => ({
+              agentDirectives: map,
+              agents: state.agents.map((a) => {
+                const d = map[a.id.toLowerCase()]
+                return d !== undefined ? { ...a, userDirectives: d, customDirective: d } : a
+              }),
+            }))
+          }
+        } catch (err) {
+          console.error('[fetchAgentDirectives] Erreur:', err)
+        }
+      },
+
+      saveAgentDirective: async (agentId, directives) => {
+        const key = agentId.trim().toLowerCase()
+        set((state) => ({
+          agentDirectives: { ...state.agentDirectives, [key]: directives },
+          agents: state.agents.map((a) =>
+            a.id.toLowerCase() === key
+              ? { ...a, userDirectives: directives, customDirective: directives }
+              : a
+          ),
+        }))
+        try {
+          const res = await fetch('/api/agents/directives', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ agentId: key, directives }),
+          })
+          return res.ok
+        } catch (err) {
+          console.error('[saveAgentDirective] Erreur:', err)
+          return false
+        }
+      },
+
       toggleNotification: (key) => {
         const state = get()
         const notifications = { ...INITIAL_NOTIFICATIONS, ...state.settings.notifications }
+        const nextNotifications = { ...notifications, [key]: !notifications[key] }
         set({
           settings: {
             ...state.settings,
-            notifications: { ...notifications, [key]: !notifications[key] },
+            notifications: nextNotifications,
           },
         })
+        void get().saveCompanySettings({ notifications: nextNotifications })
       },
 
       updateSubscription: (tier, options) => {

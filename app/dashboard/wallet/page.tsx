@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useMemo } from 'react'
+import React, { useMemo, useEffect } from 'react'
 import { useDashboardStore, type Transaction } from '@/lib/store'
 import { Wallet, Download, TrendingUp, TrendingDown, Banknote, PiggyBank } from 'lucide-react'
 import { useLanguage } from '@/components/providers/LanguageProvider'
@@ -47,7 +47,12 @@ export default function WalletPage() {
   const tokens = useDashboardStore((s) => s.tokens)
   const treasuryLoading = useDashboardStore((s) => s.treasuryLoading)
   const transactions = useDashboardStore((s) => s.transactions)
+  const fetchTransactions = useDashboardStore((s) => s.fetchTransactions)
   const missions = useDashboardStore((s) => s.missions)
+
+  useEffect(() => {
+    fetchTransactions()
+  }, [fetchTransactions])
 
   const { masseSalarialeMois, economieReference } = useMemo(() => {
     const now = new Date()
