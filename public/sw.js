@@ -3,7 +3,7 @@
  * Cache-first pour les assets statiques, Network-first pour les API
  */
 
-const CACHE_NAME = 'santarai-v1'
+const CACHE_NAME = 'santarai-v2'
 const STATIC_ASSETS = [
   '/',
   '/dashboard',

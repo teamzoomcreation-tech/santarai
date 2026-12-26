@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react'
+import React, { useState, useMemo, useRef, useEffect, Suspense } from 'react'
 import { useRouter } from 'next/navigation'
 import { Canvas, useFrame, useThree } from '@react-three/fiber'
 import {
@@ -9,9 +9,7 @@ import {
   SpotLight,
   Grid,
   Stars,
-  Text,
   Sparkles,
-  Billboard,
   Line,
 } from '@react-three/drei'
 import * as THREE from 'three'
@@ -132,37 +130,103 @@ function MeetingCameraWide({ isCircleLayout }: { isCircleLayout: boolean }) {
 }
 
 // --- 2. FX MATRIX ---
+// IMPORTANT : on n'utilise PAS <Text> (troika) ici. troika génère ses glyphes SDF via
+// un canvas WebGL dédié par instance : avec 20+ libellés, Chrome dépasse sa limite
+// (~16 contextes) et évince le contexte principal de la scène → « Context Lost », écran noir.
+// On dessine donc les bits « 0 / 1 » une seule fois dans une CanvasTexture 2D partagée.
+const bitTextureCache: Partial<Record<'0' | '1', THREE.CanvasTexture>> = {}
+function getBitTexture(val: '0' | '1'): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null
+  const cached = bitTextureCache[val]
+  if (cached) return cached
+  const canvas = document.createElement('canvas')
+  canvas.width = 64
+  canvas.height = 64
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+  ctx.fillStyle = '#ffffff'
+  ctx.font = 'bold 52px monospace'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(val, 32, 34)
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.colorSpace = THREE.SRGBColorSpace
+  bitTextureCache[val] = tex
+  return tex
+}
+
 function BinaryStream({ color }: { color: string }) {
   const bits = useMemo(
     () =>
       Array.from({ length: 14 }).map(() => ({
         pos: new THREE.Vector3((Math.random() - 0.5) * 2.2, Math.random() * 3.2, (Math.random() - 0.5) * 2.2),
         speed: 0.6 + Math.random() * 0.9,
-        val: Math.random() > 0.5 ? '1' : '0',
+        val: (Math.random() > 0.5 ? '1' : '0') as '0' | '1',
       })),
     []
   )
+  const spriteRefs = useRef<(THREE.Sprite | null)[]>([])
 
   useFrame((_state, delta) => {
-    bits.forEach((bit) => {
+    bits.forEach((bit, i) => {
       bit.pos.y += bit.speed * delta
       if (bit.pos.y > 3.6) bit.pos.y = 0
+      const s = spriteRefs.current[i]
+      if (s) s.position.y = bit.pos.y
     })
   })
 
   return (
     <group>
-      {bits.map((bit, i) => (
-        <Text
-          key={i}
-          position={[bit.pos.x, bit.pos.y, bit.pos.z]}
-          fontSize={0.09}
-          color={color}
-          fillOpacity={0.65}
-        >
-          {bit.val}
-        </Text>
-      ))}
+      {bits.map((bit, i) => {
+        const map = getBitTexture(bit.val)
+        if (!map) return null
+        return (
+          <sprite
+            key={i}
+            ref={(el) => {
+              spriteRefs.current[i] = el
+            }}
+            position={[bit.pos.x, bit.pos.y, bit.pos.z]}
+            scale={[0.16, 0.16, 0.16]}
+          >
+            <spriteMaterial map={map} color={color} transparent opacity={0.7} depthWrite={false} toneMapped={false} />
+          </sprite>
+        )
+      })}
+    </group>
+  )
+}
+
+// --- 2a. Garde-fou : un asset 3D (HDR, GLB…) qui échoue ne doit jamais faire tomber toute la salle ---
+class SceneErrorBoundary extends React.Component<
+  { fallback?: React.ReactNode; children: React.ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  componentDidCatch(error: unknown) {
+    console.warn('[SalleDeTravail3D] élément 3D désactivé :', error)
+  }
+  render() {
+    return this.state.failed ? (this.props.fallback ?? null) : this.props.children
+  }
+}
+
+// Silhouette procédurale si le modèle GLB ne peut pas être chargé
+function FallbackHumanoid({ color }: { color: string }) {
+  return (
+    <group>
+      <mesh position={[0, 0.95, 0]} castShadow>
+        <capsuleGeometry args={[0.38, 1.0, 8, 16]} />
+        <meshStandardMaterial color="#1e293b" metalness={0.6} roughness={0.35} emissive={color} emissiveIntensity={0.15} />
+      </mesh>
+      <mesh position={[0, 2.05, 0]} castShadow>
+        <sphereGeometry args={[0.3, 24, 24]} />
+        <meshStandardMaterial color="#0f172a" metalness={0.7} roughness={0.25} emissive={color} emissiveIntensity={0.35} />
+      </mesh>
     </group>
   )
 }
@@ -334,13 +398,22 @@ function AgentUnit({
     return Math.atan2(-coords.x, -coords.z)
   }, [isCircleLayout, coords.x, coords.z])
 
+  // Position initiale directe au poste (évite l'empilement au centre au premier rendu)
+  useEffect(() => {
+    groupRef.current?.position.set(coords.x, coords.baseY, coords.z)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   useFrame((state, delta) => {
     if (groupRef.current) {
       const breathingOffset =
         Math.sin(state.clock.elapsedTime * (isLiveWorking ? 2.6 : 1.2) + index * 0.7) *
         (isLiveWorking ? 0.14 : 0.08)
       const targetVec = new THREE.Vector3(coords.x, coords.baseY + breathingOffset, coords.z)
-      groupRef.current.position.lerp(targetVec, delta * 3.2)
+      // Amorti indépendant du framerate : alpha ∈ [0,1] même après un onglet en arrière-plan
+      // (avec `delta * 3.2`, une frame > 0.6 s faisait diverger les salariés à l'infini → disparus).
+      const alpha = 1 - Math.exp(-3.2 * Math.min(delta, 1))
+      groupRef.current.position.lerp(targetVec, alpha)
     }
     if (ringRef.current) {
       ringRef.current.rotation.z += delta * (isLiveWorking ? 2.4 : isInConference ? 1.4 : 0.35)
@@ -448,19 +521,23 @@ function AgentUnit({
           <meshBasicMaterial transparent opacity={0} />
         </mesh>
 
-        <group scale={7.5}>
-          <AgentAvatar
-            agentData={{
-              id: agent.id,
-              name: agent.name,
-              role: agent.role,
-              category: '',
-              description: '',
-              price: 0,
-              tokens: agent.xp ?? 0,
-            }}
-          />
-        </group>
+        <SceneErrorBoundary fallback={<FallbackHumanoid color={theme.hex} />}>
+          <Suspense fallback={<FallbackHumanoid color={theme.hex} />}>
+            <group scale={7.5}>
+              <AgentAvatar
+                agentData={{
+                  id: agent.id,
+                  name: agent.name,
+                  role: agent.role,
+                  category: '',
+                  description: '',
+                  price: 0,
+                  tokens: agent.xp ?? 0,
+                }}
+              />
+            </group>
+          </Suspense>
+        </SceneErrorBoundary>
 
         {/* Socle station de travail holographique */}
         <mesh ref={ringRef} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.06, 0]}>
@@ -510,19 +587,18 @@ function AgentUnit({
           </Html>
         )}
 
-        {/* Rôle 3D Billboard */}
-        <Billboard follow={true} position={[0, 1.55, 0.85]}>
-          <Text
-            fontSize={0.18}
-            color={isLiveWorking ? '#22d3ee' : '#e2e8f0'}
-            anchorX="center"
-            anchorY="middle"
-            outlineWidth={0.02}
-            outlineColor="#000000"
+        {/* Rôle (libellé DOM léger — pas de troika Text, cf. note BinaryStream) */}
+        <Html position={[0, 1.55, 0.85]} center zIndexRange={[8, 0]} style={{ pointerEvents: 'none' }}>
+          <span
+            className="text-[10px] font-bold uppercase tracking-wider whitespace-nowrap"
+            style={{
+              color: isLiveWorking ? '#22d3ee' : '#e2e8f0',
+              textShadow: '0 0 4px #000, 0 0 2px #000',
+            }}
           >
             {isLiveWorking ? (agent.currentStepLabel?.slice(0, 28) || 'PRODUCTION...') : agent.role}
-          </Text>
-        </Billboard>
+          </span>
+        </Html>
 
         {/* Poste de travail holographique (vrai statut, tâche live, XP & missions) */}
         <Html
@@ -647,6 +723,8 @@ export default function LiveOfficeScene({
   const [inspectedAgentId, setInspectedAgentId] = useState<string | null>(null)
   const [showFeedOverlay, setShowFeedOverlay] = useState(true)
   const cameraControlsRef = useRef<any>(null)
+  const [glLost, setGlLost] = useState(false)
+  const [canvasKey, setCanvasKey] = useState(0)
   const { currentLang } = useLanguage()
   const t = translations[currentLang] ?? translations.fr
 
@@ -770,9 +848,25 @@ export default function LiveOfficeScene({
 
       {/* ZONE 3D */}
       <div className="flex-1 relative w-full h-full min-h-0">
-        <Canvas camera={{ position: [0, 11, 28], fov: 45 }} shadows dpr={[1, 1.5]}>
+        <Canvas
+          key={canvasKey}
+          camera={{ position: [0, 11, 28], fov: 45 }}
+          shadows
+          dpr={[1, 1.5]}
+          style={{ width: '100%', height: '100%' }}
+          gl={{ powerPreference: 'high-performance', antialias: true }}
+          onCreated={({ gl }) => {
+            const el = gl.domElement
+            el.addEventListener('webglcontextlost', () => setGlLost(true))
+            el.addEventListener('webglcontextrestored', () => setGlLost(false))
+          }}
+        >
           <color attach="background" args={['#020617']} />
-          <Environment preset="city" />
+          <SceneErrorBoundary fallback={<hemisphereLight args={['#93c5fd', '#0b1224', 0.9]} />}>
+            <Suspense fallback={null}>
+              <Environment preset="city" />
+            </Suspense>
+          </SceneErrorBoundary>
           <CameraResponsiveness />
           <MeetingCameraWide isCircleLayout={isCircleLayout} />
           <ambientLight intensity={0.25} />
@@ -839,6 +933,29 @@ export default function LiveOfficeScene({
           <ContactShadows resolution={1024} scale={120} blur={2} opacity={0.4} color="#000000" />
           <CameraControls ref={cameraControlsRef} makeDefault />
         </Canvas>
+
+        {glLost && (
+          <div className="absolute inset-0 z-30 flex items-center justify-center pointer-events-none">
+            <div
+              role="alert"
+              className="pointer-events-auto flex flex-col items-center gap-3 rounded-xl border border-amber-400/30 bg-[#050c1d]/90 px-5 py-4 text-center backdrop-blur-md"
+            >
+              <span className="text-xs font-semibold text-amber-200">
+                Le moteur 3D a été interrompu par le navigateur.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setGlLost(false)
+                  setCanvasKey((k) => k + 1)
+                }}
+                className="rounded-lg border border-cyan-400/40 bg-cyan-600/80 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-white hover:bg-cyan-500"
+              >
+                Relancer la salle 3D
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* TICKER LIVE OPÉRATIONS (bas gauche) */}
         {recentFeed.length > 0 && showFeedOverlay && (
